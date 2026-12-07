@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changes
-- SIP replies echo the request's Via/From/To/Call-ID/CSeq and end with a blank line, an ACK or a SIP response gets no reply, and `Server` is now `FPBX-17.0.32(22.6.0)` - [#421](https://github.com/SentryPeer/SentryPeer/pull/421)
+- SIP replies echo request headers and suppress replies to ACKs and SIP responses. [#421](https://github.com/SentryPeer/SentryPeer/pull/421)
 
 ## [v5.0.0] - 2026-10-15
 
