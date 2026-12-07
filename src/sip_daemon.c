@@ -367,9 +367,14 @@ int sip_send_reply(sentrypeer_config const *config,
 	char to_tag[9] = { 0 };
 	char reply[2048];
 
+	// An empty packet is not answered
+	char const *request = sip_event->packet;
+	if (request[0] == '\0') {
+		return EXIT_SUCCESS;
+	}
+
 	// An ACK or a SIP response is never answered (RFC 3261 §17.2.1). The SIP
 	// version is case-insensitive (§7.1).
-	char const *request = sip_event->packet;
 	while (strncmp(request, "\r\n", 2) == 0) {
 		request += 2;
 	}

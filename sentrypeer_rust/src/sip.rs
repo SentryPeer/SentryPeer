@@ -156,7 +156,7 @@ fn to_has_tag(to: &[u8]) -> bool {
 /// Builds a 200 OK that echoes the request's Via/From/To/Call-ID/CSeq
 /// (RFC 3261 §8.2.6). Headers missing from the request get static defaults.
 /// An ACK or a SIP response gets `None`, as neither is ever answered
-/// (RFC 3261 §17.2.1).
+/// (RFC 3261 §17.2.1). So does an empty packet.
 pub fn build_sip_reply(request: &[u8]) -> Option<Vec<u8>> {
     // Like the C path, ignore everything after the first NUL
     let request = request.split(|&b| b == 0).next().unwrap_or_default();
@@ -168,7 +168,7 @@ pub fn build_sip_reply(request: &[u8]) -> Option<Vec<u8>> {
     let is_response = start_line
         .get(..4)
         .is_some_and(|p| p.eq_ignore_ascii_case(b"SIP/"));
-    if start_line.starts_with(b"ACK ") || is_response {
+    if request.is_empty() || start_line.starts_with(b"ACK ") || is_response {
         return None;
     }
     // A truncated value would not match the request, so an over-long one
@@ -796,7 +796,9 @@ mod tests {
     }
 
     #[test]
-    fn test_no_reply_to_ack_or_response() {
+    fn test_unanswered_packets() {
+        // An empty datagram or a zero-byte read
+        assert!(build_sip_reply(b"").is_none());
         assert!(build_sip_reply(b"ACK sip:x SIP/2.0\r\nCall-ID: a\r\n\r\n").is_none());
         assert!(build_sip_reply(b"\r\nACK sip:x SIP/2.0\r\n\r\n").is_none());
         assert!(build_sip_reply(b"SIP/2.0 200 OK\r\nCall-ID: a\r\n\r\n").is_none());
