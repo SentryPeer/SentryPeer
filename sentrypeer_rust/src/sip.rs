@@ -585,9 +585,11 @@ pub(crate) unsafe extern "C" fn shutdown_sip(sentrypeer_c_config: *const sentryp
 }
 
 /// A `CString` can't hold an interior NUL, so swap NULs for `.` instead of
-/// dropping the packet.
+/// dropping the packet. Every other byte is kept as it is, so the parser gets
+/// the packet at its original length.
 fn packet_to_cstring(buf: &[u8]) -> Option<CString> {
-    CString::new(String::from_utf8_lossy(buf).replace('\0', ".")).ok()
+    let bytes: Vec<u8> = buf.iter().map(|&b| if b == 0 { b'.' } else { b }).collect();
+    CString::new(bytes).ok()
 }
 
 pub fn log_sip_packet(
@@ -1000,6 +1002,15 @@ mod tests {
         assert_eq!(
             packet_to_cstring(packet).as_deref(),
             Some(c"INVITE sip:test.SIP/2.0\r\n.")
+        );
+    }
+
+    #[test]
+    fn test_packet_to_cstring_keeps_invalid_utf8() {
+        let packet = b"Call-ID: \xff\xfe\r\n";
+        assert_eq!(
+            packet_to_cstring(packet).map(CString::into_bytes),
+            Some(packet.to_vec())
         );
     }
 
