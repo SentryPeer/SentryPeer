@@ -156,7 +156,8 @@ fn to_has_tag(to: &[u8]) -> bool {
 /// Builds a 200 OK that echoes the request's Via/From/To/Call-ID/CSeq
 /// (RFC 3261 §8.2.6). Headers missing from the request get static defaults.
 /// An ACK or a SIP response gets `None`, as neither is ever answered
-/// (RFC 3261 §17.2.1). So does an empty packet.
+/// (RFC 3261 §17.2.1). So does an empty packet, and a request with a header
+/// over its echo limit.
 pub fn build_sip_reply(request: &[u8]) -> Option<Vec<u8>> {
     // Like the C path, ignore everything after the first NUL
     let request = request.split(|&b| b == 0).next().unwrap_or_default();
@@ -171,32 +172,35 @@ pub fn build_sip_reply(request: &[u8]) -> Option<Vec<u8>> {
     if request.is_empty() || start_line.starts_with(b"ACK ") || is_response {
         return None;
     }
-    // A truncated value would not match the request, so an over-long one
-    // gets the default
-    let header = |name: &'static str, max_len: usize, default: &'static str| {
-        header_values(request, name)
-            .next()
-            .filter(|v| v.len() <= max_len)
-            .unwrap_or(default.as_bytes())
+    // A reply that cannot carry the request's own values cannot be matched
+    // to it, so a value or a Via chain over its limit means no reply. A
+    // missing header gets the default.
+    let header = |name: &'static str, max_len: usize, default: &'static str| match header_values(
+        request, name,
+    )
+    .next()
+    {
+        Some(value) if value.len() > max_len => None,
+        Some(value) => Some(value),
+        None => Some(default.as_bytes()),
     };
 
-    // Echo the Vias in order (RFC 3261 §8.2.6.2) up to the first that does
-    // not fit
+    // Echo the Vias in order (RFC 3261 §8.2.6.2)
     let mut via = Vec::new();
     for value in header_values(request, "Via") {
         let line = [b"Via: ", value, b"\r\n"].concat();
         if value.len() > MAX_VALUE_LEN || via.len() + line.len() > MAX_VIA_LINES_LEN {
-            break;
+            return None;
         }
         via.extend(line);
     }
     if via.is_empty() {
         via.extend(b"Via: SIP/2.0/UDP 127.0.0.1:56940\r\n");
     }
-    let from = header("From", MAX_VALUE_LEN, "<sip:sipsak@127.0.0.1>;tag=464eb44f");
-    let to = header("To", MAX_VALUE_LEN, "<sip:asterisk@127.0.0.1>");
-    let call_id = header("Call-ID", MAX_VALUE_LEN, "1179563087@127.0.0.1");
-    let cseq = header("CSeq", MAX_CSEQ_LEN, "1 OPTIONS");
+    let from = header("From", MAX_VALUE_LEN, "<sip:sipsak@127.0.0.1>;tag=464eb44f")?;
+    let to = header("To", MAX_VALUE_LEN, "<sip:asterisk@127.0.0.1>")?;
+    let call_id = header("Call-ID", MAX_VALUE_LEN, "1179563087@127.0.0.1")?;
+    let cseq = header("CSeq", MAX_CSEQ_LEN, "1 OPTIONS")?;
 
     // A final response needs a To tag (RFC 3261 §8.2.6.2)
     let tag = if to_has_tag(to) {
@@ -822,33 +826,18 @@ mod tests {
                 [name.as_bytes(), b": ", &a(len), end.as_bytes()].concat()
             };
 
-            // A value at the limit is echoed, one byte over gets the default
+            // A value at the limit is echoed, one byte over means no reply
             let fields = [
-                (
-                    "From",
-                    MAX_VALUE_LEN,
-                    "\r\n",
-                    "From: <sip:sipsak@127.0.0.1>;tag=464eb44f\r\n",
-                ),
-                (
-                    "To",
-                    MAX_VALUE_LEN,
-                    ";tag=",
-                    "To: <sip:asterisk@127.0.0.1>;tag=",
-                ),
-                (
-                    "Call-ID",
-                    MAX_VALUE_LEN,
-                    "\r\n",
-                    "Call-ID: 1179563087@127.0.0.1\r\n",
-                ),
-                ("CSeq", MAX_CSEQ_LEN, "\r\n", "CSeq: 1 OPTIONS\r\n"),
+                ("From", MAX_VALUE_LEN, "\r\n"),
+                ("To", MAX_VALUE_LEN, ";tag="),
+                ("Call-ID", MAX_VALUE_LEN, "\r\n"),
+                ("CSeq", MAX_CSEQ_LEN, "\r\n"),
             ];
-            for (name, limit, end, default) in fields {
+            for (name, limit, end) in fields {
                 let reply = reply_with(&line(name, limit, "\r\n"));
                 assert!(contains(&reply, &line(name, limit, end)), "{name} {fill}");
                 let reply = reply_with(&line(name, limit + 1, "\r\n"));
-                assert!(contains(&reply, default.as_bytes()), "{name} {fill}");
+                assert!(reply.is_empty(), "{name} {fill}");
             }
 
             // Via lines of 255 + 256 bytes fill the limit exactly
@@ -858,18 +847,11 @@ mod tests {
                 &reply,
                 &[b"\r\n", first.as_slice(), &second, b"Call-ID: "].concat()
             ));
-            // One byte more and the second no longer fits
+            // One byte more, or one over-long Via, means no reply
             let reply = reply_with(&[first.as_slice(), &line("Via", 250, "\r\n")].concat());
-            assert!(contains(
-                &reply,
-                &[b"\r\n", first.as_slice(), b"Call-ID: "].concat()
-            ));
-            // An over-long first Via gets the default, not the next Via
-            let reply = reply_with(&[line("Via", 256, "\r\n").as_slice(), b"Via: b\r\n"].concat());
-            assert!(contains(
-                &reply,
-                b"\r\nVia: SIP/2.0/UDP 127.0.0.1:56940\r\nCall-ID: "
-            ));
+            assert!(reply.is_empty());
+            let reply = reply_with(&[b"Via: b\r\n", line("Via", 256, "\r\n").as_slice()].concat());
+            assert!(reply.is_empty());
         }
     }
 

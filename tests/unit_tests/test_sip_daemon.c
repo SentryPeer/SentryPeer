@@ -150,22 +150,30 @@ static void append_header(char *out, char const *name, char fill, size_t len)
 	out[used + len] = '\0';
 }
 
+// Asserts that `request` gets no reply: the first to arrive is the probe's
+static void assert_no_reply(char const *request)
+{
+	char const probe[] = "OPTIONS sip:x SIP/2.0\r\nCall-ID: probe\r\n\r\n";
+	char reply[2048];
+
+	roundtrip_after(request, probe, strlen(probe), reply, sizeof(reply));
+	assert_non_null(strstr(reply, "Call-ID: probe\r\n"));
+}
+
 void test_sip_send_reply_value_limits(void **state)
 {
 	(void)state; /* unused */
 
-	// A value at the limit is echoed, one byte over gets the default
+	// A value at the limit is echoed, one byte over means no reply
 	struct {
 		char const *name;
 		size_t limit;
 		char const *end;
-		char const *fallback;
 	} fields[] = {
-		{ "From", 255, "\r\n",
-		  "From: <sip:sipsak@127.0.0.1>;tag=464eb44f\r\n" },
-		{ "To", 255, ";tag=", "To: <sip:asterisk@127.0.0.1>;tag=" },
-		{ "Call-ID", 255, "\r\n", "Call-ID: 1179563087@127.0.0.1\r\n" },
-		{ "CSeq", 63, "\r\n", "CSeq: 1 OPTIONS\r\n" },
+		{ "From", 255, "\r\n" },
+		{ "To", 255, ";tag=" },
+		{ "Call-ID", 255, "\r\n" },
+		{ "CSeq", 63, "\r\n" },
 	};
 	// The limits count bytes, so 0xff (invalid UTF-8) is no different
 	char const fills[] = { 'a', '\xff' };
@@ -191,7 +199,7 @@ void test_sip_send_reply_value_limits(void **state)
 			append_header(request, fields[i].name, fill,
 				      fields[i].limit + 1);
 			strcat(request, "\r\n\r\n");
-			assert_reply_contains(request, fields[i].fallback);
+			assert_no_reply(request);
 		}
 
 		// Via lines of 255 + 256 bytes fill the limit exactly
@@ -205,23 +213,18 @@ void test_sip_send_reply_value_limits(void **state)
 		strcat(expected, "\r\nCall-ID: ");
 		assert_reply_contains(request, expected);
 
-		// One byte more and the second no longer fits
+		// One byte more, or one over-long Via, means no reply
 		strcpy(request, "OPTIONS sip:x SIP/2.0\r\n");
 		append_header(request, "Via", fill, 248);
 		strcat(request, "\r\n");
-		strcpy(expected, request + strlen("OPTIONS sip:x SIP/2.0"));
 		append_header(request, "Via", fill, 250);
 		strcat(request, "\r\n\r\n");
-		strcat(expected, "Call-ID: ");
-		assert_reply_contains(request, expected);
+		assert_no_reply(request);
 
-		// An over-long first Via gets the default, not the next Via
-		strcpy(request, "OPTIONS sip:x SIP/2.0\r\n");
+		strcpy(request, "OPTIONS sip:x SIP/2.0\r\nVia: b\r\n");
 		append_header(request, "Via", fill, 256);
-		strcat(request, "\r\nVia: b\r\n\r\n");
-		assert_reply_contains(
-			request, "\r\nVia: SIP/2.0/UDP 127.0.0.1:56940\r\n"
-				 "Call-ID: ");
+		strcat(request, "\r\n\r\n");
+		assert_no_reply(request);
 	}
 }
 
@@ -367,15 +370,10 @@ void test_sip_send_reply_unanswered_packets(void **state)
 				     "ACK sip:x SIP/2.0\r\nCall-ID: a\r\n\r\n",
 				     "SIP/2.0 200 OK\r\nCall-ID: a\r\n\r\n",
 				     "sip/2.0 200 OK\r\nCall-ID: a\r\n\r\n" };
-	char const probe[] = "OPTIONS sip:x SIP/2.0\r\nCall-ID: probe\r\n\r\n";
-	char reply[2048];
 
-	// The first reply to arrive is the probe's
 	for (size_t i = 0; i < sizeof(unanswered) / sizeof(unanswered[0]);
 	     i++) {
-		roundtrip_after(unanswered[i], probe, strlen(probe), reply,
-				sizeof(reply));
-		assert_non_null(strstr(reply, "Call-ID: probe\r\n"));
+		assert_no_reply(unanswered[i]);
 	}
 }
 

@@ -219,13 +219,20 @@ static char *sip_after_header_name(char *line, char const *name)
 	return *p == ':' ? p + 1 : NULL;
 }
 
+enum sip_header_result {
+	SIP_HEADER_ABSENT,
+	SIP_HEADER_FOUND,
+	SIP_HEADER_TOO_LONG,
+};
+
 // Copies the value of the `nth` (from 0) `header_name` header in `packet`
 // into `out`, skipping empty ones. A value that does not fit is not copied.
 // The compact form of the name also matches. The daemon's copy of the packet
 // can be shorter than `packet_len`, so stop at its first NUL.
-static bool sip_extract_header_value(char const *packet, size_t packet_len,
-				     char const *header_name, size_t nth,
-				     char *out, size_t out_len)
+static enum sip_header_result
+sip_extract_header_value(char const *packet, size_t packet_len,
+			 char const *header_name, size_t nth, char *out,
+			 size_t out_len)
 {
 	assert(packet);
 	assert(header_name);
@@ -235,11 +242,11 @@ static bool sip_extract_header_value(char const *packet, size_t packet_len,
 	size_t copy_len = strnlen(packet, packet_len);
 	char *buf = calloc(copy_len + 1, 1);
 	if (buf == NULL) {
-		return false;
+		return SIP_HEADER_ABSENT;
 	}
 	memcpy(buf, packet, copy_len);
 
-	bool found = false;
+	enum sip_header_result result = SIP_HEADER_ABSENT;
 	char const *compact = sip_compact_form(header_name);
 	char *line = buf;
 
@@ -265,11 +272,12 @@ static bool sip_extract_header_value(char const *packet, size_t packet_len,
 				value_len--;
 			}
 			if (value_len > 0 && nth-- == 0) {
-				// A truncated value would not match the request
 				if (value_len < out_len) {
 					memcpy(out, p, value_len);
 					out[value_len] = '\0';
-					found = true;
+					result = SIP_HEADER_FOUND;
+				} else {
+					result = SIP_HEADER_TOO_LONG;
 				}
 				break;
 			}
@@ -282,7 +290,7 @@ static bool sip_extract_header_value(char const *packet, size_t packet_len,
 	}
 
 	free(buf);
-	return found;
+	return result;
 }
 
 static pthread_once_t to_tag_salt_once = PTHREAD_ONCE_INIT;
@@ -383,29 +391,40 @@ int sip_send_reply(sentrypeer_config const *config,
 		return EXIT_SUCCESS;
 	}
 
-	// Echo the Vias in order (RFC 3261 §8.2.6.2) up to the first that does
-	// not fit
-	for (size_t n = 0;
-	     sip_extract_header_value(sip_event->packet, sip_event->packet_len,
-				      "Via", n, via, sizeof(via));
-	     n++) {
-		size_t space = sizeof(via_lines) - via_len;
-		int written = snprintf(via_lines + via_len, space,
-				       "Via: %s\r\n", via);
-		if (written < 0 || (size_t)written >= space) {
-			via_lines[via_len] = '\0';
+	// Echo the Vias in order (RFC 3261 §8.2.6.2). A reply that cannot carry
+	// the request's own values cannot be matched to it, so a value or a
+	// Via chain over its limit means no reply.
+	for (size_t n = 0;; n++) {
+		enum sip_header_result result = sip_extract_header_value(
+			sip_event->packet, sip_event->packet_len, "Via", n, via,
+			sizeof(via));
+		if (result == SIP_HEADER_ABSENT) {
 			break;
+		}
+		size_t space = sizeof(via_lines) - via_len;
+		int written = result == SIP_HEADER_FOUND ?
+				      snprintf(via_lines + via_len, space,
+					       "Via: %s\r\n", via) :
+				      -1;
+		if (written < 0 || (size_t)written >= space) {
+			return EXIT_SUCCESS;
 		}
 		via_len += (size_t)written;
 	}
-	sip_extract_header_value(sip_event->packet, sip_event->packet_len,
-				 "From", 0, from, sizeof(from));
-	sip_extract_header_value(sip_event->packet, sip_event->packet_len, "To",
-				 0, to, sizeof(to));
-	sip_extract_header_value(sip_event->packet, sip_event->packet_len,
-				 "Call-ID", 0, call_id, sizeof(call_id));
-	sip_extract_header_value(sip_event->packet, sip_event->packet_len,
-				 "CSeq", 0, cseq, sizeof(cseq));
+	if (sip_extract_header_value(sip_event->packet, sip_event->packet_len,
+				     "From", 0, from,
+				     sizeof(from)) == SIP_HEADER_TOO_LONG ||
+	    sip_extract_header_value(sip_event->packet, sip_event->packet_len,
+				     "To", 0, to,
+				     sizeof(to)) == SIP_HEADER_TOO_LONG ||
+	    sip_extract_header_value(sip_event->packet, sip_event->packet_len,
+				     "Call-ID", 0, call_id,
+				     sizeof(call_id)) == SIP_HEADER_TOO_LONG ||
+	    sip_extract_header_value(sip_event->packet, sip_event->packet_len,
+				     "CSeq", 0, cseq,
+				     sizeof(cseq)) == SIP_HEADER_TOO_LONG) {
+		return EXIT_SUCCESS;
+	}
 
 	// A final response needs a To-tag (RFC 3261 §8.2.6.2)
 	if (!sip_to_has_tag(to)) {
