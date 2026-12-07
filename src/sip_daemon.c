@@ -311,9 +311,10 @@ static uint64_t sip_hash_field(uint64_t hash, char const *field)
 	return hash;
 }
 
-// Writes a To tag that stays the same when the request is retransmitted
-// (RFC 3261 §8.2.6.2). It is salted per process, so it cannot be predicted
-// from the request.
+// Writes a To tag that is the same for identical retransmissions of a
+// request within this process (RFC 3261 §8.2.6.2). The per-process salt
+// makes it differ between runs. It is not a cryptographic guarantee that
+// the tag cannot be predicted.
 static void sip_to_tag(char const *via, char const *call_id, char const *from,
 		       char const *cseq, char *out, size_t out_len)
 {

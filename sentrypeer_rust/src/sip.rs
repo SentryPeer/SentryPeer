@@ -112,11 +112,12 @@ fn header_values<'a>(request: &'a [u8], header_name: &'a str) -> impl Iterator<I
         })
 }
 
-/// Keyed per process, so a To tag cannot be predicted from the request.
+/// Keyed per process, so tags differ between runs.
 static TAG_HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
-/// A To tag that stays the same when the request is retransmitted
-/// (RFC 3261 §8.2.6.2).
+/// A To tag that is the same for identical retransmissions of a request
+/// within this process (RFC 3261 §8.2.6.2). The 32 bit tag is not a
+/// cryptographic guarantee that it cannot be predicted.
 fn to_tag(via: &[u8], call_id: &[u8], from: &[u8], cseq: &[u8]) -> String {
     let hash = TAG_HASHER.hash_one((via, call_id, from, cseq));
     format!("{:08x}", hash >> 32)
