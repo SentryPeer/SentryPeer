@@ -65,9 +65,9 @@ fn header_values<'a>(request: &'a str, header_name: &'a str) -> impl Iterator<It
             {
                 return None;
             }
-            // A stray CR, LF or NUL ends the value
+            // A stray CR or LF ends the value
             let value = value
-                .split(['\r', '\n', '\0'])
+                .split(['\r', '\n'])
                 .next()
                 .unwrap_or_default()
                 .trim_matches(WSP);
@@ -101,6 +101,8 @@ fn to_has_tag(to: &str) -> bool {
 /// An ACK or a SIP response gets `None`, as neither is ever answered
 /// (RFC 3261 §17.2.1).
 pub fn build_sip_reply(request: &[u8]) -> Option<Vec<u8>> {
+    // Like the C path, ignore everything after the first NUL
+    let request = request.split(|&b| b == 0).next().unwrap_or_default();
     let request = String::from_utf8_lossy(request);
     let start_line = request.trim_start_matches("\r\n");
     // The SIP version is case-insensitive (RFC 3261 §7.1)
@@ -764,6 +766,9 @@ mod tests {
         for (headers, line) in echoed {
             assert!(reply_with(headers).contains(line), "{headers:?}");
         }
+        let reply = reply_with("Call-ID: a\0b\r\nCSeq: 7 OPTIONS\r\n");
+        assert!(reply.contains("Call-ID: a\r\n"));
+        assert!(reply.contains("CSeq: 1 OPTIONS\r\n"));
 
         // Every Via is echoed, in order
         let reply = reply_with("Via: a\r\nVia: b\r\n");
