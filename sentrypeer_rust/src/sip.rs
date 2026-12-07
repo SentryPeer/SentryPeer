@@ -104,7 +104,7 @@ pub fn build_sip_reply(request: &[u8]) -> Vec<u8> {
          Accept-Encoding: text/plain\r\n\
          Accept-Language: en\r\n\
          Server: FPBX-17.0.32(22.6.0)\r\n\
-         Content-Length:  0\r\n"
+         Content-Length:  0\r\n\r\n"
     )
     .into_bytes()
 }
@@ -661,6 +661,8 @@ mod tests {
             assert!(reply.contains(&format!("{line}\r\n")), "{line}");
         }
         assert!(reply.contains("To: <sip:1000@127.0.0.1>;tag="));
+        // A blank line ends the headers (RFC 3261 §7)
+        assert!(reply.ends_with("Content-Length:  0\r\n\r\n"));
     }
 
     #[test]

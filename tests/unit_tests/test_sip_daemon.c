@@ -115,6 +115,10 @@ void test_sip_send_reply_correlates_request_headers(void **state)
 	assert_non_null(strstr(reply, "CSeq: 42 OPTIONS"));
 	assert_non_null(strstr(reply, "To: <sip:1000@127.0.0.1>;tag="));
 	assert_non_null(strstr(reply, "Server: FPBX-17.0.32(22.6.0)"));
+	// A blank line ends the headers (RFC 3261 §7)
+	size_t len = strlen(reply);
+	assert_true(len >= 4);
+	assert_string_equal(reply + len - 4, "\r\n\r\n");
 }
 
 void test_sip_send_reply_preserves_existing_to_tag(void **state)

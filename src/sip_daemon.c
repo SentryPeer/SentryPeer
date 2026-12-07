@@ -315,7 +315,7 @@ int sip_send_reply(sentrypeer_config const *config,
 		"Accept-Encoding: text/plain\r\n"
 		"Accept-Language: en\r\n"
 		"Server: FPBX-17.0.32(22.6.0)\r\n"
-		"Content-Length:  0\r\n",
+		"Content-Length:  0\r\n\r\n",
 		via, call_id, from, to, to_tag[0] != '\0' ? ";tag=" : "",
 		to_tag, cseq);
 
