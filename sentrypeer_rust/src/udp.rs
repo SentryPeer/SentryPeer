@@ -51,8 +51,7 @@ pub async fn handle_udp_connection(
         );
     }
 
-    if sip_responsive_mode {
-        let reply = build_sip_reply(&buf[..bytes_read]);
+    if sip_responsive_mode && let Some(reply) = build_sip_reply(&buf[..bytes_read]) {
         udp_socket.send_to(&reply, peer_addr).await?;
     }
 

@@ -72,8 +72,12 @@ fn to_has_tag(to: &str) -> bool {
 
 /// Builds a 200 OK that echoes the request's Via/From/To/Call-ID/CSeq
 /// (RFC 3261 §8.2.6). Headers missing from the request get static defaults.
-pub fn build_sip_reply(request: &[u8]) -> Vec<u8> {
+/// An ACK gets `None`, as it is never answered (RFC 3261 §17.2.1).
+pub fn build_sip_reply(request: &[u8]) -> Option<Vec<u8>> {
     let request = String::from_utf8_lossy(request);
+    if request.trim_start_matches("\r\n").starts_with("ACK ") {
+        return None;
+    }
     let header = |name: &str, default: &str| {
         header_values(&request, name)
             .next()
@@ -99,7 +103,7 @@ pub fn build_sip_reply(request: &[u8]) -> Vec<u8> {
         to.push_str(&format!(";tag={}", &tag[..8]));
     }
 
-    format!(
+    let reply = format!(
         "SIP/2.0 200 OK\r\n\
          {via}\
          Call-ID: {call_id}\r\n\
@@ -113,8 +117,8 @@ pub fn build_sip_reply(request: &[u8]) -> Vec<u8> {
          Accept-Language: en\r\n\
          Server: FPBX-17.0.32(22.6.0)\r\n\
          Content-Length:  0\r\n\r\n"
-    )
-    .into_bytes()
+    );
+    Some(reply.into_bytes())
 }
 
 // Allow any type that implements AsyncWriteExt so we can use tokio::net::TcpStream for TCP
@@ -123,7 +127,10 @@ pub async fn gen_sip_reply<T>(mut writer: WriteHalf<T>, request: &[u8])
 where
     T: AsyncWriteExt,
 {
-    if let Err(err) = writer.write_all(&build_sip_reply(request)).await {
+    let Some(reply) = build_sip_reply(request) else {
+        return;
+    };
+    if let Err(err) = writer.write_all(&reply).await {
         eprintln!("Failed to write SIP reply: {err}");
     }
 }
@@ -640,7 +647,7 @@ mod tests {
     const DEFAULT_CALL_ID: &str = "Call-ID: 1179563087@127.0.0.1\r\n";
 
     fn reply_for(request: &[u8]) -> String {
-        String::from_utf8_lossy(&build_sip_reply(request)).into_owned()
+        String::from_utf8_lossy(&build_sip_reply(request).unwrap_or_default()).into_owned()
     }
 
     /// Reply to an OPTIONS request that has `headers` after the request line
@@ -671,6 +678,12 @@ mod tests {
         assert!(reply.contains("To: <sip:1000@127.0.0.1>;tag="));
         // A blank line ends the headers (RFC 3261 §7)
         assert!(reply.ends_with("Content-Length:  0\r\n\r\n"));
+    }
+
+    #[test]
+    fn test_no_reply_to_ack() {
+        assert!(build_sip_reply(b"ACK sip:x SIP/2.0\r\nCall-ID: a\r\n\r\n").is_none());
+        assert!(build_sip_reply(b"\r\nACK sip:x SIP/2.0\r\n\r\n").is_none());
     }
 
     #[test]

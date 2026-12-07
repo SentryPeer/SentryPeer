@@ -283,6 +283,15 @@ int sip_send_reply(sentrypeer_config const *config,
 	char to_tag[UTILS_UUID_STRING_LEN] = { 0 };
 	char reply[2048];
 
+	// An ACK is never answered (RFC 3261 §17.2.1)
+	char const *request = sip_event->packet;
+	while (strncmp(request, "\r\n", 2) == 0) {
+		request += 2;
+	}
+	if (strncmp(request, "ACK ", 4) == 0) {
+		return EXIT_SUCCESS;
+	}
+
 	// Echo every Via in order (RFC 3261 §8.2.6.2), as many as fit
 	for (size_t n = 0;
 	     sip_extract_header_value(sip_event->packet, sip_event->packet_len,

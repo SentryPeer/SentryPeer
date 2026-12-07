@@ -37,8 +37,10 @@
 // Sends `request` through sip_send_reply() and reads the reply from a
 // loopback socket. Like the daemon, the event gets a strndup'd copy of the
 // request (it ends at the first NUL) and the full length as packet_len.
-static void send_reply_roundtrip(char const *request, size_t request_len,
-				 char *reply, size_t reply_len)
+// Returns recv()'s result.
+static ssize_t try_reply_roundtrip(char const *request, size_t request_len,
+				   char *reply, size_t reply_len,
+				   int recv_flags)
 {
 	sentrypeer_config *config = sentrypeer_config_new();
 	assert_non_null(config);
@@ -73,12 +75,20 @@ static void send_reply_roundtrip(char const *request, size_t request_len,
 
 	assert_int_equal(sip_send_reply(config, event), EXIT_SUCCESS);
 	memset(reply, 0, reply_len);
-	assert_true(recv(client_sock, reply, reply_len - 1, 0) > 0);
+	ssize_t received = recv(client_sock, reply, reply_len - 1, recv_flags);
 
 	sip_message_event_destroy(&event);
 	close(client_sock);
 	close(server_sock);
 	sentrypeer_config_destroy(&config);
+	return received;
+}
+
+static void send_reply_roundtrip(char const *request, size_t request_len,
+				 char *reply, size_t reply_len)
+{
+	assert_true(try_reply_roundtrip(request, request_len, reply, reply_len,
+					0) > 0);
 }
 
 static void assert_reply_contains(char const *request, char const *expected)
@@ -181,6 +191,18 @@ void test_sip_send_reply_header_edge_cases(void **state)
 	send_reply_roundtrip(stray_lf, strlen(stray_lf), reply, sizeof(reply));
 	assert_non_null(strstr(reply, "Call-ID: x\r\n"));
 	assert_null(strstr(reply, "Content-Length: 999"));
+}
+
+void test_sip_send_reply_no_reply_to_ack(void **state)
+{
+	(void)state; /* unused */
+
+	char const request[] = "ACK sip:x SIP/2.0\r\nCall-ID: a\r\n\r\n";
+	char reply[2048];
+
+	// Loopback delivery is immediate, so no wait is needed
+	assert_true(try_reply_roundtrip(request, strlen(request), reply,
+					sizeof(reply), MSG_DONTWAIT) < 0);
 }
 
 void test_sip_send_reply_ignores_bytes_after_nul(void **state)
