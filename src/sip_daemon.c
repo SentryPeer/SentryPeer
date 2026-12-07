@@ -320,16 +320,33 @@ static void sip_to_tag(char const *via, char const *call_id, char const *from,
 	snprintf(out, out_len, "%08x", (unsigned int)(hash >> 32));
 }
 
-// True if `to` has a tag parameter: ";" SWS "tag" SWS "=" (RFC 3261 §25.1)
+// True if `to` has a tag header parameter: ";" SWS "tag" SWS "=" (RFC 3261
+// §25.1). One inside the URI's angle brackets or a quoted string is not.
 static bool sip_to_has_tag(char const *to)
 {
-	for (char const *p = strchr(to, ';'); p != NULL;
-	     p = strchr(p + 1, ';')) {
-		char const *q = p + 1 + strspn(p + 1, " \t");
-		if (strncasecmp(q, "tag", 3) == 0) {
-			q += 3;
-			if (q[strspn(q, " \t")] == '=') {
-				return true;
+	bool in_quotes = false;
+	bool in_uri = false;
+
+	for (char const *p = to; *p != '\0'; p++) {
+		if (in_quotes) {
+			if (*p == '\\' && p[1] != '\0') {
+				p++;
+			} else if (*p == '"') {
+				in_quotes = false;
+			}
+		} else if (in_uri) {
+			in_uri = *p != '>';
+		} else if (*p == '"') {
+			in_quotes = true;
+		} else if (*p == '<') {
+			in_uri = true;
+		} else if (*p == ';') {
+			char const *q = p + 1 + strspn(p + 1, " \t");
+			if (strncasecmp(q, "tag", 3) == 0) {
+				q += 3;
+				if (q[strspn(q, " \t")] == '=') {
+					return true;
+				}
 			}
 		}
 	}

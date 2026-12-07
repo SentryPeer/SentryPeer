@@ -242,22 +242,34 @@ void test_sip_send_reply_to_tag_is_stable_per_request(void **state)
 				strlen("To: t;tag=") + 8);
 }
 
-void test_sip_send_reply_preserves_existing_to_tag(void **state)
+void test_sip_send_reply_to_tag_detection(void **state)
 {
 	(void)state; /* unused */
 
-	char const *to_values[] = { "<sip:1000@127.0.0.1>;tag=abc",
-				    "<sip:1000@127.0.0.1>; tag=abc" };
+	// A tag header parameter is kept. One in the URI or a quoted display
+	// name is not a To tag, so one is added.
+	struct {
+		char const *to;
+		char const *end;
+	} cases[] = {
+		{ "<sip:1000@127.0.0.1>;tag=abc", "\r\n" },
+		{ "<sip:1000@127.0.0.1>; tag=abc", "\r\n" },
+		{ "sip:1000@127.0.0.1;tag=abc", "\r\n" },
+		{ "\"a;tag=x\" <sip:1000@127.0.0.1;tag=y>;tag=abc", "\r\n" },
+		{ "<sip:1000@127.0.0.1;tag=x>", ";tag=" },
+		{ "\"a;tag=x\" <sip:1000@127.0.0.1>", ";tag=" },
+		{ "\"a\\\";tag=x\" <sip:1000@127.0.0.1>", ";tag=" },
+	};
 
-	for (size_t i = 0; i < sizeof(to_values) / sizeof(to_values[0]); i++) {
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
 		char request[128];
 		char expected[64];
 
 		snprintf(request, sizeof(request),
 			 "OPTIONS sip:x SIP/2.0\r\nTo: %s\r\n\r\n",
-			 to_values[i]);
-		snprintf(expected, sizeof(expected), "To: %s\r\n",
-			 to_values[i]);
+			 cases[i].to);
+		snprintf(expected, sizeof(expected), "To: %s%s", cases[i].to,
+			 cases[i].end);
 		assert_reply_contains(request, expected);
 	}
 }

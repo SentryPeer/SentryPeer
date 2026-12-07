@@ -90,15 +90,35 @@ fn to_tag(via: &str, call_id: &str, from: &str, cseq: &str) -> String {
     format!("{:08x}", hash >> 32)
 }
 
-/// True if `to` has a `tag` parameter. Whitespace is allowed around `;` and `=`.
+/// True if `to` has a `tag` header parameter. One inside the URI's angle
+/// brackets or a quoted string is not. Whitespace is allowed around `;` and `=`.
 fn to_has_tag(to: &str) -> bool {
-    to.split(';').skip(1).any(|param| {
-        let param = param.trim_start_matches(WSP);
-        param
-            .get(..3)
-            .is_some_and(|t| t.eq_ignore_ascii_case("tag"))
-            && param[3..].trim_start_matches(WSP).starts_with('=')
-    })
+    let (mut in_quotes, mut in_uri, mut escaped) = (false, false, false);
+    for (i, c) in to.char_indices() {
+        if in_quotes {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_quotes = false,
+                _ => {}
+            }
+        } else if in_uri {
+            in_uri = c != '>';
+        } else if c == '"' {
+            in_quotes = true;
+        } else if c == '<' {
+            in_uri = true;
+        } else if c == ';' {
+            let param = to.get(i + 1..).unwrap_or_default();
+            let param = param.trim_start_matches(WSP);
+            let name = param.get(..3).unwrap_or_default();
+            let rest = param.get(3..).unwrap_or_default();
+            if name.eq_ignore_ascii_case("tag") && rest.trim_start_matches(WSP).starts_with('=') {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Builds a 200 OK that echoes the request's Via/From/To/Call-ID/CSeq
@@ -797,14 +817,28 @@ mod tests {
     }
 
     #[test]
-    fn test_reply_keeps_existing_to_tag() {
+    fn test_reply_to_tag_detection() {
+        // A tag header parameter is kept
         for to in [
             "<sip:1000@127.0.0.1>;tag=abc",
             "<sip:1000@127.0.0.1>; tag=abc",
+            "sip:1000@127.0.0.1;tag=abc",
+            "\"a;tag=x\" <sip:1000@127.0.0.1;tag=y>;tag=abc",
         ] {
             let reply = reply_with(&format!("To: {to}\r\n"));
 
             assert!(reply.contains(&format!("To: {to}\r\n")), "{to}");
+        }
+
+        // One in the URI or a quoted display name is not a To tag
+        for to in [
+            "<sip:1000@127.0.0.1;tag=x>",
+            "\"a;tag=x\" <sip:1000@127.0.0.1>",
+            "\"a\\\";tag=x\" <sip:1000@127.0.0.1>",
+        ] {
+            let reply = reply_with(&format!("To: {to}\r\n"));
+
+            assert!(reply.contains(&format!("To: {to};tag=")), "{to}");
         }
     }
 
