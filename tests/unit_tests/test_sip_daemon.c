@@ -205,7 +205,8 @@ void test_sip_send_reply_no_reply_to_ack_or_response(void **state)
 	(void)state; /* unused */
 
 	char const *packets[] = { "ACK sip:x SIP/2.0\r\nCall-ID: a\r\n\r\n",
-				  "SIP/2.0 200 OK\r\nCall-ID: a\r\n\r\n" };
+				  "SIP/2.0 200 OK\r\nCall-ID: a\r\n\r\n",
+				  "sip/2.0 200 OK\r\nCall-ID: a\r\n\r\n" };
 	char reply[2048];
 
 	// Loopback delivery is immediate, so no wait is needed

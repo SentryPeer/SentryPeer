@@ -93,7 +93,11 @@ fn to_has_tag(to: &str) -> bool {
 pub fn build_sip_reply(request: &[u8]) -> Option<Vec<u8>> {
     let request = String::from_utf8_lossy(request);
     let start_line = request.trim_start_matches("\r\n");
-    if start_line.starts_with("ACK ") || start_line.starts_with("SIP/") {
+    // The SIP version is case-insensitive (RFC 3261 §7.1)
+    let is_response = start_line
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("SIP/"));
+    if start_line.starts_with("ACK ") || is_response {
         return None;
     }
     let header = |name: &str, default: &str| {
@@ -703,6 +707,7 @@ mod tests {
         assert!(build_sip_reply(b"ACK sip:x SIP/2.0\r\nCall-ID: a\r\n\r\n").is_none());
         assert!(build_sip_reply(b"\r\nACK sip:x SIP/2.0\r\n\r\n").is_none());
         assert!(build_sip_reply(b"SIP/2.0 200 OK\r\nCall-ID: a\r\n\r\n").is_none());
+        assert!(build_sip_reply(b"sip/2.0 200 OK\r\nCall-ID: a\r\n\r\n").is_none());
     }
 
     #[test]
