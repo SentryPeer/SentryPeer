@@ -36,9 +36,22 @@ use crate::{sentrypeer_config, sip_log_event, sip_message_event_destroy, sip_mes
 
 const WSP: [char; 2] = [' ', '\t'];
 
-/// Non-empty values of every `header_name` header, in order. The headers end
-/// at the first blank line, so the body is never searched.
+/// Compact form of a header name (RFC 3261 §7.3.3), or `None` if it has none.
+fn compact_form(header_name: &str) -> Option<&'static str> {
+    match header_name {
+        "Via" => Some("v"),
+        "From" => Some("f"),
+        "To" => Some("t"),
+        "Call-ID" => Some("i"),
+        _ => None,
+    }
+}
+
+/// Non-empty values of every `header_name` header, in order. The compact form
+/// of the name also matches. The headers end at the first blank line, so the
+/// body is never searched.
 fn header_values<'a>(request: &'a str, header_name: &'a str) -> impl Iterator<Item = &'a str> {
+    let compact = compact_form(header_name);
     // Leading CRLFs are allowed (RFC 3261 §7.5)
     request
         .split("\r\n")
@@ -46,7 +59,10 @@ fn header_values<'a>(request: &'a str, header_name: &'a str) -> impl Iterator<It
         .take_while(|l| !l.is_empty())
         .filter_map(move |line| {
             let (name, value) = line.split_once(':')?;
-            if !name.trim_end_matches(WSP).eq_ignore_ascii_case(header_name) {
+            let name = name.trim_end_matches(WSP);
+            if !name.eq_ignore_ascii_case(header_name)
+                && !compact.is_some_and(|c| name.eq_ignore_ascii_case(c))
+            {
                 return None;
             }
             // A stray CR, LF or NUL ends the value
@@ -725,6 +741,10 @@ mod tests {
         // Every Via is echoed, in order
         let reply = reply_with("Via: a\r\nVia: b\r\n");
         assert!(reply.contains("\r\nVia: a\r\nVia: b\r\nCall-ID: "));
+
+        // Compact header names (RFC 3261 §7.3.3)
+        let reply = reply_with("v: a\r\nVia: b\r\nf: c\r\nt: d;tag=e\r\ni: g\r\n");
+        assert!(reply.contains("\r\nVia: a\r\nVia: b\r\nCall-ID: g\r\nFrom: c\r\nTo: d;tag=e\r\n"));
 
         // A header in the body, and empty or blank values, fall back
         for headers in [

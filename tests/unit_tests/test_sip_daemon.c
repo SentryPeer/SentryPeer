@@ -175,6 +175,13 @@ void test_sip_send_reply_header_edge_cases(void **state)
 		"OPTIONS sip:x SIP/2.0\r\nVia: a\r\nVia: b\r\n\r\n",
 		"\r\nVia: a\r\nVia: b\r\nCall-ID: ");
 
+	// Compact header names (RFC 3261 §7.3.3)
+	assert_reply_contains(
+		"OPTIONS sip:x SIP/2.0\r\nv: a\r\nVia: b\r\nf: c\r\n"
+		"t: d;tag=e\r\ni: g\r\n\r\n",
+		"\r\nVia: a\r\nVia: b\r\nCall-ID: g\r\nFrom: c\r\n"
+		"To: d;tag=e\r\n");
+
 	// A header in the body is not echoed
 	char const in_body[] = "OPTIONS sip:x SIP/2.0\r\nVia: v\r\n\r\n"
 			       "Call-ID: body\r\n";

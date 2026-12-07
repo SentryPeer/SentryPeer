@@ -187,9 +187,41 @@ int sip_log_event(sentrypeer_config *config, const sip_message_event *sip_event)
 	return EXIT_SUCCESS;
 }
 
+// Compact form of a header name (RFC 3261 §7.3.3), or NULL if it has none
+static char const *sip_compact_form(char const *header_name)
+{
+	if (strcmp(header_name, "Via") == 0) {
+		return "v";
+	}
+	if (strcmp(header_name, "From") == 0) {
+		return "f";
+	}
+	if (strcmp(header_name, "To") == 0) {
+		return "t";
+	}
+	if (strcmp(header_name, "Call-ID") == 0) {
+		return "i";
+	}
+	return NULL;
+}
+
+// Returns the text after `name` and its colon if `line` starts with them,
+// else NULL
+static char *sip_after_header_name(char *line, char const *name)
+{
+	size_t name_len = strlen(name);
+	if (strncasecmp(line, name, name_len) != 0) {
+		return NULL;
+	}
+	char *p = line + name_len;
+	p += strspn(p, " \t");
+	return *p == ':' ? p + 1 : NULL;
+}
+
 // Copies the value of the `nth` (from 0) `header_name` header in `packet`
-// into `out`, skipping empty ones. The daemon's copy of the packet can be
-// shorter than `packet_len`, so stop at its first NUL.
+// into `out`, skipping empty ones. The compact form of the name also matches.
+// The daemon's copy of the packet can be shorter than `packet_len`, so stop
+// at its first NUL.
 static bool sip_extract_header_value(char const *packet, size_t packet_len,
 				     char const *header_name, size_t nth,
 				     char *out, size_t out_len)
@@ -207,7 +239,7 @@ static bool sip_extract_header_value(char const *packet, size_t packet_len,
 	memcpy(buf, packet, copy_len);
 
 	bool found = false;
-	size_t name_len = strlen(header_name);
+	char const *compact = sip_compact_form(header_name);
 	char *line = buf;
 
 	// Ignore leading CRLFs (RFC 3261 §7.5)
@@ -219,28 +251,26 @@ static bool sip_extract_header_value(char const *packet, size_t packet_len,
 	while (*line != '\0' && strncmp(line, "\r\n", 2) != 0) {
 		char *line_end = strstr(line, "\r\n");
 
-		if (strncasecmp(line, header_name, name_len) == 0) {
-			char *p = line + name_len;
+		char *p = sip_after_header_name(line, header_name);
+		if (p == NULL && compact != NULL) {
+			p = sip_after_header_name(line, compact);
+		}
+		if (p != NULL) {
 			p += strspn(p, " \t");
-			if (*p == ':') {
-				p++;
-				p += strspn(p, " \t");
-				// A stray CR or LF ends the value
-				size_t value_len = strcspn(p, "\r\n");
-				while (value_len > 0 &&
-				       (p[value_len - 1] == ' ' ||
-					p[value_len - 1] == '\t')) {
-					value_len--;
+			// A stray CR or LF ends the value
+			size_t value_len = strcspn(p, "\r\n");
+			while (value_len > 0 && (p[value_len - 1] == ' ' ||
+						 p[value_len - 1] == '\t')) {
+				value_len--;
+			}
+			if (value_len > 0 && nth-- == 0) {
+				if (value_len >= out_len) {
+					value_len = out_len - 1;
 				}
-				if (value_len > 0 && nth-- == 0) {
-					if (value_len >= out_len) {
-						value_len = out_len - 1;
-					}
-					memcpy(out, p, value_len);
-					out[value_len] = '\0';
-					found = true;
-					break;
-				}
+				memcpy(out, p, value_len);
+				out[value_len] = '\0';
+				found = true;
+				break;
 			}
 		}
 
