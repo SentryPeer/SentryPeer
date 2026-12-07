@@ -34,12 +34,44 @@ use crate::udp::handle_udp_connection;
 // Our C FFI functions
 use crate::{sentrypeer_config, sip_log_event, sip_message_event_destroy, sip_message_event_new};
 
-const WSP: [char; 2] = [' ', '\t'];
-
 // Echo limits in bytes. The C path has the same ones.
 const MAX_VALUE_LEN: usize = 255;
 const MAX_CSEQ_LEN: usize = 63;
 const MAX_VIA_LINES_LEN: usize = 511;
+
+// The reply is built from the request's raw bytes, like the C path, so the
+// limits and the echoed values do not depend on the bytes being valid UTF-8.
+
+/// Trims spaces and tabs from the start of `bytes`.
+fn trim_wsp_start(mut bytes: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = bytes {
+        bytes = rest;
+    }
+    bytes
+}
+
+/// Trims spaces and tabs from the end of `bytes`.
+fn trim_wsp_end(mut bytes: &[u8]) -> &[u8] {
+    while let [rest @ .., b' ' | b'\t'] = bytes {
+        bytes = rest;
+    }
+    bytes
+}
+
+/// The lines of `bytes`, split at each CRLF.
+fn crlf_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = Some(bytes);
+    std::iter::from_fn(move || {
+        let bytes = rest?;
+        let Some(at) = bytes.windows(2).position(|w| w == b"\r\n") else {
+            rest = None;
+            return Some(bytes);
+        };
+        let (line, tail) = bytes.split_at(at);
+        rest = tail.get(2..);
+        Some(line)
+    })
+}
 
 /// Compact form of a header name (RFC 3261 §7.3.3), or `None` if it has none.
 fn compact_form(header_name: &str) -> Option<&'static str> {
@@ -55,27 +87,27 @@ fn compact_form(header_name: &str) -> Option<&'static str> {
 /// Non-empty values of every `header_name` header, in order. The compact form
 /// of the name also matches. The headers end at the first blank line, so the
 /// body is never searched.
-fn header_values<'a>(request: &'a str, header_name: &'a str) -> impl Iterator<Item = &'a str> {
+fn header_values<'a>(request: &'a [u8], header_name: &'a str) -> impl Iterator<Item = &'a [u8]> {
     let compact = compact_form(header_name);
     // Leading CRLFs are allowed (RFC 3261 §7.5)
-    request
-        .split("\r\n")
+    crlf_lines(request)
         .skip_while(|l| l.is_empty())
         .take_while(|l| !l.is_empty())
         .filter_map(move |line| {
-            let (name, value) = line.split_once(':')?;
-            let name = name.trim_end_matches(WSP);
-            if !name.eq_ignore_ascii_case(header_name)
-                && !compact.is_some_and(|c| name.eq_ignore_ascii_case(c))
+            let colon = line.iter().position(|&b| b == b':')?;
+            let (name, value) = line.split_at(colon);
+            let name = trim_wsp_end(name);
+            if !name.eq_ignore_ascii_case(header_name.as_bytes())
+                && !compact.is_some_and(|c| name.eq_ignore_ascii_case(c.as_bytes()))
             {
                 return None;
             }
             // A stray CR or LF ends the value
             let value = value
-                .split(['\r', '\n'])
-                .next()
-                .unwrap_or_default()
-                .trim_matches(WSP);
+                .get(1..)?
+                .split(|b| matches!(b, b'\r' | b'\n'))
+                .next()?;
+            let value = trim_wsp_end(trim_wsp_start(value));
             (!value.is_empty()).then_some(value)
         })
 }
@@ -85,35 +117,35 @@ static TAG_HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
 /// A To tag that stays the same when the request is retransmitted
 /// (RFC 3261 §8.2.6.2).
-fn to_tag(via: &str, call_id: &str, from: &str, cseq: &str) -> String {
+fn to_tag(via: &[u8], call_id: &[u8], from: &[u8], cseq: &[u8]) -> String {
     let hash = TAG_HASHER.hash_one((via, call_id, from, cseq));
     format!("{:08x}", hash >> 32)
 }
 
 /// True if `to` has a `tag` header parameter. One inside the URI's angle
 /// brackets or a quoted string is not. Whitespace is allowed around `;` and `=`.
-fn to_has_tag(to: &str) -> bool {
+fn to_has_tag(to: &[u8]) -> bool {
     let (mut in_quotes, mut in_uri, mut escaped) = (false, false, false);
-    for (i, c) in to.char_indices() {
+    for (i, &c) in to.iter().enumerate() {
         if in_quotes {
             match c {
                 _ if escaped => escaped = false,
-                '\\' => escaped = true,
-                '"' => in_quotes = false,
+                b'\\' => escaped = true,
+                b'"' => in_quotes = false,
                 _ => {}
             }
         } else if in_uri {
-            in_uri = c != '>';
-        } else if c == '"' {
+            in_uri = c != b'>';
+        } else if c == b'"' {
             in_quotes = true;
-        } else if c == '<' {
+        } else if c == b'<' {
             in_uri = true;
-        } else if c == ';' {
-            let param = to.get(i + 1..).unwrap_or_default();
-            let param = param.trim_start_matches(WSP);
-            let name = param.get(..3).unwrap_or_default();
-            let rest = param.get(3..).unwrap_or_default();
-            if name.eq_ignore_ascii_case("tag") && rest.trim_start_matches(WSP).starts_with('=') {
+        } else if c == b';' {
+            let param = trim_wsp_start(to.get(i + 1..).unwrap_or_default());
+            if let Some((name, rest)) = param.split_at_checked(3)
+                && name.eq_ignore_ascii_case(b"tag")
+                && trim_wsp_start(rest).first() == Some(&b'=')
+            {
                 return true;
             }
         }
@@ -128,65 +160,79 @@ fn to_has_tag(to: &str) -> bool {
 pub fn build_sip_reply(request: &[u8]) -> Option<Vec<u8>> {
     // Like the C path, ignore everything after the first NUL
     let request = request.split(|&b| b == 0).next().unwrap_or_default();
-    let request = String::from_utf8_lossy(request);
-    let start_line = request.trim_start_matches("\r\n");
+    let mut start_line = request;
+    while let Some(rest) = start_line.strip_prefix(b"\r\n") {
+        start_line = rest;
+    }
     // The SIP version is case-insensitive (RFC 3261 §7.1)
     let is_response = start_line
         .get(..4)
-        .is_some_and(|p| p.eq_ignore_ascii_case("SIP/"));
-    if start_line.starts_with("ACK ") || is_response {
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"SIP/"));
+    if start_line.starts_with(b"ACK ") || is_response {
         return None;
     }
     // A truncated value would not match the request, so an over-long one
     // gets the default
-    let header = |name: &str, max_len: usize, default: &str| {
-        header_values(&request, name)
+    let header = |name: &'static str, max_len: usize, default: &'static str| {
+        header_values(request, name)
             .next()
             .filter(|v| v.len() <= max_len)
-            .unwrap_or(default)
-            .to_string()
+            .unwrap_or(default.as_bytes())
     };
 
     // Echo the Vias in order (RFC 3261 §8.2.6.2) up to the first that does
     // not fit
-    let mut via = String::new();
-    for value in header_values(&request, "Via") {
-        let line = format!("Via: {value}\r\n");
+    let mut via = Vec::new();
+    for value in header_values(request, "Via") {
+        let line = [b"Via: ", value, b"\r\n"].concat();
         if value.len() > MAX_VALUE_LEN || via.len() + line.len() > MAX_VIA_LINES_LEN {
             break;
         }
-        via.push_str(&line);
+        via.extend(line);
     }
     if via.is_empty() {
-        via.push_str("Via: SIP/2.0/UDP 127.0.0.1:56940\r\n");
+        via.extend(b"Via: SIP/2.0/UDP 127.0.0.1:56940\r\n");
     }
     let from = header("From", MAX_VALUE_LEN, "<sip:sipsak@127.0.0.1>;tag=464eb44f");
-    let mut to = header("To", MAX_VALUE_LEN, "<sip:asterisk@127.0.0.1>");
+    let to = header("To", MAX_VALUE_LEN, "<sip:asterisk@127.0.0.1>");
     let call_id = header("Call-ID", MAX_VALUE_LEN, "1179563087@127.0.0.1");
     let cseq = header("CSeq", MAX_CSEQ_LEN, "1 OPTIONS");
 
     // A final response needs a To tag (RFC 3261 §8.2.6.2)
-    if !to_has_tag(&to) {
-        to.push_str(&format!(";tag={}", to_tag(&via, &call_id, &from, &cseq)));
-    }
+    let tag = if to_has_tag(to) {
+        String::new()
+    } else {
+        format!(";tag={}", to_tag(&via, call_id, from, cseq))
+    };
 
-    let reply = format!(
-        "SIP/2.0 200 OK\r\n\
-         {via}\
-         Call-ID: {call_id}\r\n\
-         From: {from}\r\n\
-         To: {to}\r\n\
-         CSeq: {cseq}\r\n\
-         Accept: application/sdp, application/dialog-info+xml, application/simple-message-summary, application/xpidf+xml, application/cpim-pidf+xml, application/pidf+xml, application/pidf+xml, application/dialog-info+xml, application/simple-message-summary, message/sipfrag;version=2.0\r\n\
-         Allow: OPTIONS, SUBSCRIBE, NOTIFY, PUBLISH, INVITE, ACK, BYE, CANCEL, UPDATE, PRACK, REGISTER, REFER, MESSAGE\r\n\
-         Supported: 100rel, timer, replaces, norefersub\r\n\
-         Accept-Encoding: text/plain\r\n\
-         Accept-Language: en\r\n\
-         Server: FPBX-17.0.32(22.6.0)\r\n\
-         Content-Length:  0\r\n\r\n"
-    );
-    Some(reply.into_bytes())
+    Some(
+        [
+            b"SIP/2.0 200 OK\r\n",
+            via.as_slice(),
+            b"Call-ID: ",
+            call_id,
+            b"\r\nFrom: ",
+            from,
+            b"\r\nTo: ",
+            to,
+            tag.as_bytes(),
+            b"\r\nCSeq: ",
+            cseq,
+            b"\r\n",
+            REPLY_TAIL.as_bytes(),
+        ]
+        .concat(),
+    )
 }
+
+/// The headers and blank line that end every reply.
+const REPLY_TAIL: &str = "Accept: application/sdp, application/dialog-info+xml, application/simple-message-summary, application/xpidf+xml, application/cpim-pidf+xml, application/pidf+xml, application/pidf+xml, application/dialog-info+xml, application/simple-message-summary, message/sipfrag;version=2.0\r\n\
+     Allow: OPTIONS, SUBSCRIBE, NOTIFY, PUBLISH, INVITE, ACK, BYE, CANCEL, UPDATE, PRACK, REGISTER, REFER, MESSAGE\r\n\
+     Supported: 100rel, timer, replaces, norefersub\r\n\
+     Accept-Encoding: text/plain\r\n\
+     Accept-Language: en\r\n\
+     Server: FPBX-17.0.32(22.6.0)\r\n\
+     Content-Length:  0\r\n\r\n";
 
 // Allow any type that implements AsyncWriteExt so we can use tokio::net::TcpStream for TCP
 // and tokio_rustls::TlsStream<tokio::net::TcpStream> for TLS, e.g. WriteHalf<TlsStream<TcpStream>
@@ -757,50 +803,70 @@ mod tests {
 
     #[test]
     fn test_reply_value_limits() {
-        let a = |len: usize| "a".repeat(len);
-
-        // A value at the limit is echoed, one byte over gets the default
-        let fields = [
-            (
-                "From",
-                MAX_VALUE_LEN,
-                "\r\n",
-                "From: <sip:sipsak@127.0.0.1>;tag=464eb44f\r\n",
-            ),
-            (
-                "To",
-                MAX_VALUE_LEN,
-                ";tag=",
-                "To: <sip:asterisk@127.0.0.1>;tag=",
-            ),
-            (
-                "Call-ID",
-                MAX_VALUE_LEN,
-                "\r\n",
-                "Call-ID: 1179563087@127.0.0.1\r\n",
-            ),
-            ("CSeq", MAX_CSEQ_LEN, "\r\n", "CSeq: 1 OPTIONS\r\n"),
-        ];
-        for (name, limit, end, default) in fields {
-            let reply = reply_with(&format!("{name}: {}\r\n", a(limit)));
-            assert!(
-                reply.contains(&format!("\r\n{name}: {}{end}", a(limit))),
-                "{name}"
-            );
-            let reply = reply_with(&format!("{name}: {}\r\n", a(limit + 1)));
-            assert!(reply.contains(default), "{name}");
+        fn contains(reply: &[u8], part: &[u8]) -> bool {
+            reply.windows(part.len()).any(|w| w == part)
+        }
+        fn reply_with(headers: &[u8]) -> Vec<u8> {
+            let request = [b"OPTIONS sip:x SIP/2.0\r\n", headers, b"\r\n"].concat();
+            build_sip_reply(&request).unwrap_or_default()
         }
 
-        // Via lines of 255 + 256 bytes fill the limit exactly
-        let (first, second) = (a(248), a(249));
-        let reply = reply_with(&format!("Via: {first}\r\nVia: {second}\r\n"));
-        assert!(reply.contains(&format!("\r\nVia: {first}\r\nVia: {second}\r\nCall-ID: ")));
-        // One byte more and the second no longer fits
-        let reply = reply_with(&format!("Via: {first}\r\nVia: {second}a\r\n"));
-        assert!(reply.contains(&format!("\r\nVia: {first}\r\nCall-ID: ")));
-        // An over-long first Via gets the default, not the next Via
-        let reply = reply_with(&format!("Via: {}\r\nVia: b\r\n", a(MAX_VALUE_LEN + 1)));
-        assert!(reply.contains("\r\nVia: SIP/2.0/UDP 127.0.0.1:56940\r\nCall-ID: "));
+        // The limits count bytes, so 0xff (invalid UTF-8) is no different
+        for fill in [b'a', 0xff] {
+            let a = |len: usize| vec![fill; len];
+            let line = |name: &str, len: usize, end: &str| {
+                [name.as_bytes(), b": ", &a(len), end.as_bytes()].concat()
+            };
+
+            // A value at the limit is echoed, one byte over gets the default
+            let fields = [
+                (
+                    "From",
+                    MAX_VALUE_LEN,
+                    "\r\n",
+                    "From: <sip:sipsak@127.0.0.1>;tag=464eb44f\r\n",
+                ),
+                (
+                    "To",
+                    MAX_VALUE_LEN,
+                    ";tag=",
+                    "To: <sip:asterisk@127.0.0.1>;tag=",
+                ),
+                (
+                    "Call-ID",
+                    MAX_VALUE_LEN,
+                    "\r\n",
+                    "Call-ID: 1179563087@127.0.0.1\r\n",
+                ),
+                ("CSeq", MAX_CSEQ_LEN, "\r\n", "CSeq: 1 OPTIONS\r\n"),
+            ];
+            for (name, limit, end, default) in fields {
+                let reply = reply_with(&line(name, limit, "\r\n"));
+                assert!(contains(&reply, &line(name, limit, end)), "{name} {fill}");
+                let reply = reply_with(&line(name, limit + 1, "\r\n"));
+                assert!(contains(&reply, default.as_bytes()), "{name} {fill}");
+            }
+
+            // Via lines of 255 + 256 bytes fill the limit exactly
+            let (first, second) = (line("Via", 248, "\r\n"), line("Via", 249, "\r\n"));
+            let reply = reply_with(&[first.as_slice(), &second].concat());
+            assert!(contains(
+                &reply,
+                &[b"\r\n", first.as_slice(), &second, b"Call-ID: "].concat()
+            ));
+            // One byte more and the second no longer fits
+            let reply = reply_with(&[first.as_slice(), &line("Via", 250, "\r\n")].concat());
+            assert!(contains(
+                &reply,
+                &[b"\r\n", first.as_slice(), b"Call-ID: "].concat()
+            ));
+            // An over-long first Via gets the default, not the next Via
+            let reply = reply_with(&[line("Via", 256, "\r\n").as_slice(), b"Via: b\r\n"].concat());
+            assert!(contains(
+                &reply,
+                b"\r\nVia: SIP/2.0/UDP 127.0.0.1:56940\r\nCall-ID: "
+            ));
+        }
     }
 
     #[test]
