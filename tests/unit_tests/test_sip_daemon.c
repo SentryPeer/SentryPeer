@@ -34,13 +34,28 @@
 #include "../../src/sentrypeer_rust.h"
 #endif
 
-// Sends `request` through sip_send_reply() and reads the reply from a
-// loopback socket. Like the daemon, the event gets a strndup'd copy of the
-// request (it ends at the first NUL) and the full length as packet_len.
-// Returns recv()'s result.
-static ssize_t try_reply_roundtrip(char const *request, size_t request_len,
-				   char *reply, size_t reply_len,
-				   int recv_flags)
+// Passes `packet` to sip_send_reply() as the daemon would: the event gets a
+// strndup'd copy (it ends at the first NUL) and the full length as packet_len.
+static void send_packet(sentrypeer_config const *config, int server_sock,
+			struct sockaddr_in *client_addr, char const *packet,
+			size_t packet_len)
+{
+	sip_message_event *event = sip_message_event_new(
+		util_duplicate_string(packet), packet_len, server_sock,
+		util_duplicate_string("UDP"), (struct sockaddr *)client_addr,
+		util_duplicate_string("127.0.0.1"), sizeof(*client_addr),
+		util_duplicate_string("127.0.0.1"));
+	assert_non_null(event);
+
+	assert_int_equal(sip_send_reply(config, event), EXIT_SUCCESS);
+	sip_message_event_destroy(&event);
+}
+
+// Sends `unanswered` (if not NULL) and then `request` through
+// sip_send_reply() on one loopback socket pair and reads the first reply.
+// A reply to `unanswered` would arrive first.
+static void roundtrip_after(char const *unanswered, char const *request,
+			    size_t request_len, char *reply, size_t reply_len)
 {
 	sentrypeer_config *config = sentrypeer_config_new();
 	assert_non_null(config);
@@ -66,29 +81,24 @@ static ssize_t try_reply_roundtrip(char const *request, size_t request_len,
 	int server_sock = socket(AF_INET, SOCK_DGRAM, 0);
 	assert_true(server_sock >= 0);
 
-	sip_message_event *event = sip_message_event_new(
-		util_duplicate_string(request), request_len, server_sock,
-		util_duplicate_string("UDP"), (struct sockaddr *)&client_addr,
-		util_duplicate_string("127.0.0.1"), sizeof(client_addr),
-		util_duplicate_string("127.0.0.1"));
-	assert_non_null(event);
+	if (unanswered != NULL) {
+		send_packet(config, server_sock, &client_addr, unanswered,
+			    strlen(unanswered));
+	}
+	send_packet(config, server_sock, &client_addr, request, request_len);
 
-	assert_int_equal(sip_send_reply(config, event), EXIT_SUCCESS);
 	memset(reply, 0, reply_len);
-	ssize_t received = recv(client_sock, reply, reply_len - 1, recv_flags);
+	assert_true(recv(client_sock, reply, reply_len - 1, 0) > 0);
 
-	sip_message_event_destroy(&event);
 	close(client_sock);
 	close(server_sock);
 	sentrypeer_config_destroy(&config);
-	return received;
 }
 
 static void send_reply_roundtrip(char const *request, size_t request_len,
 				 char *reply, size_t reply_len)
 {
-	assert_true(try_reply_roundtrip(request, request_len, reply, reply_len,
-					0) > 0);
+	roundtrip_after(NULL, request, request_len, reply, reply_len);
 }
 
 static void assert_reply_contains(char const *request, char const *expected)
@@ -231,16 +241,18 @@ void test_sip_send_reply_no_reply_to_ack_or_response(void **state)
 {
 	(void)state; /* unused */
 
-	char const *packets[] = { "ACK sip:x SIP/2.0\r\nCall-ID: a\r\n\r\n",
-				  "SIP/2.0 200 OK\r\nCall-ID: a\r\n\r\n",
-				  "sip/2.0 200 OK\r\nCall-ID: a\r\n\r\n" };
+	char const *unanswered[] = { "ACK sip:x SIP/2.0\r\nCall-ID: a\r\n\r\n",
+				     "SIP/2.0 200 OK\r\nCall-ID: a\r\n\r\n",
+				     "sip/2.0 200 OK\r\nCall-ID: a\r\n\r\n" };
+	char const probe[] = "OPTIONS sip:x SIP/2.0\r\nCall-ID: probe\r\n\r\n";
 	char reply[2048];
 
-	// Loopback delivery is immediate, so no wait is needed
-	for (size_t i = 0; i < sizeof(packets) / sizeof(packets[0]); i++) {
-		assert_true(try_reply_roundtrip(packets[i], strlen(packets[i]),
-						reply, sizeof(reply),
-						MSG_DONTWAIT) < 0);
+	// The first reply to arrive is the probe's
+	for (size_t i = 0; i < sizeof(unanswered) / sizeof(unanswered[0]);
+	     i++) {
+		roundtrip_after(unanswered[i], probe, strlen(probe), reply,
+				sizeof(reply));
+		assert_non_null(strstr(reply, "Call-ID: probe\r\n"));
 	}
 }
 
