@@ -283,12 +283,13 @@ int sip_send_reply(sentrypeer_config const *config,
 	char to_tag[UTILS_UUID_STRING_LEN] = { 0 };
 	char reply[2048];
 
-	// An ACK is never answered (RFC 3261 §17.2.1)
+	// An ACK or a SIP response is never answered (RFC 3261 §17.2.1)
 	char const *request = sip_event->packet;
 	while (strncmp(request, "\r\n", 2) == 0) {
 		request += 2;
 	}
-	if (strncmp(request, "ACK ", 4) == 0) {
+	if (strncmp(request, "ACK ", 4) == 0 ||
+	    strncmp(request, "SIP/", 4) == 0) {
 		return EXIT_SUCCESS;
 	}
 

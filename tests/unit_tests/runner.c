@@ -82,7 +82,8 @@ int main(void)
 			test_sip_send_reply_correlates_request_headers),
 		cmocka_unit_test(test_sip_send_reply_preserves_existing_to_tag),
 		cmocka_unit_test(test_sip_send_reply_header_edge_cases),
-		cmocka_unit_test(test_sip_send_reply_no_reply_to_ack),
+		cmocka_unit_test(
+			test_sip_send_reply_no_reply_to_ack_or_response),
 		cmocka_unit_test(test_sip_send_reply_ignores_bytes_after_nul),
 		cmocka_unit_test_setup_teardown(test_json_logger,
 						test_setup_sqlite_db,

@@ -193,16 +193,20 @@ void test_sip_send_reply_header_edge_cases(void **state)
 	assert_null(strstr(reply, "Content-Length: 999"));
 }
 
-void test_sip_send_reply_no_reply_to_ack(void **state)
+void test_sip_send_reply_no_reply_to_ack_or_response(void **state)
 {
 	(void)state; /* unused */
 
-	char const request[] = "ACK sip:x SIP/2.0\r\nCall-ID: a\r\n\r\n";
+	char const *packets[] = { "ACK sip:x SIP/2.0\r\nCall-ID: a\r\n\r\n",
+				  "SIP/2.0 200 OK\r\nCall-ID: a\r\n\r\n" };
 	char reply[2048];
 
 	// Loopback delivery is immediate, so no wait is needed
-	assert_true(try_reply_roundtrip(request, strlen(request), reply,
-					sizeof(reply), MSG_DONTWAIT) < 0);
+	for (size_t i = 0; i < sizeof(packets) / sizeof(packets[0]); i++) {
+		assert_true(try_reply_roundtrip(packets[i], strlen(packets[i]),
+						reply, sizeof(reply),
+						MSG_DONTWAIT) < 0);
+	}
 }
 
 void test_sip_send_reply_ignores_bytes_after_nul(void **state)

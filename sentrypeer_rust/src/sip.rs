@@ -72,10 +72,12 @@ fn to_has_tag(to: &str) -> bool {
 
 /// Builds a 200 OK that echoes the request's Via/From/To/Call-ID/CSeq
 /// (RFC 3261 §8.2.6). Headers missing from the request get static defaults.
-/// An ACK gets `None`, as it is never answered (RFC 3261 §17.2.1).
+/// An ACK or a SIP response gets `None`, as neither is ever answered
+/// (RFC 3261 §17.2.1).
 pub fn build_sip_reply(request: &[u8]) -> Option<Vec<u8>> {
     let request = String::from_utf8_lossy(request);
-    if request.trim_start_matches("\r\n").starts_with("ACK ") {
+    let start_line = request.trim_start_matches("\r\n");
+    if start_line.starts_with("ACK ") || start_line.starts_with("SIP/") {
         return None;
     }
     let header = |name: &str, default: &str| {
@@ -681,9 +683,10 @@ mod tests {
     }
 
     #[test]
-    fn test_no_reply_to_ack() {
+    fn test_no_reply_to_ack_or_response() {
         assert!(build_sip_reply(b"ACK sip:x SIP/2.0\r\nCall-ID: a\r\n\r\n").is_none());
         assert!(build_sip_reply(b"\r\nACK sip:x SIP/2.0\r\n\r\n").is_none());
+        assert!(build_sip_reply(b"SIP/2.0 200 OK\r\nCall-ID: a\r\n\r\n").is_none());
     }
 
     #[test]
