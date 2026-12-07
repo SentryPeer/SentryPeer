@@ -32,15 +32,15 @@ pub async fn handle_udp_connection(
         eprintln!("Received UDP packet from: {peer_addr}");
     }
 
-    if log_sip_packet(
+    let logged = log_sip_packet(
         sentrypeer_config,
         buf.to_vec(),
         bytes_read,
         peer_addr,
         addr,
         "UDP",
-    ) != libc::EXIT_SUCCESS
-    {
+    ) == libc::EXIT_SUCCESS;
+    if !logged {
         eprintln!("Failed to log SIP packet");
     }
 
@@ -51,7 +51,11 @@ pub async fn handle_udp_connection(
         );
     }
 
-    if sip_responsive_mode && let Some(reply) = build_sip_reply(&buf[..bytes_read]) {
+    // Like the C path, only a packet that was parsed and logged gets a reply
+    if sip_responsive_mode
+        && logged
+        && let Some(reply) = build_sip_reply(&buf[..bytes_read])
+    {
         udp_socket.send_to(&reply, peer_addr).await?;
     }
 
@@ -201,7 +205,7 @@ Content-Length: 0\r\n\r\n";
         unsafe {
             (*sentrypeer_c_config).debug_mode = false;
             (*sentrypeer_c_config).verbose_mode = true;
-            (*sentrypeer_c_config).sip_responsive_mode = false;
+            (*sentrypeer_c_config).sip_responsive_mode = true;
         }
         let sentrypeer_config = SentryPeerConfig {
             p: sentrypeer_c_config,
@@ -216,23 +220,52 @@ Content-Length: 0\r\n\r\n";
             Err(err) => panic!("Failed to get local server address: {err}"),
         };
 
-        let mut invalid_buf = b"INVALID UDP SIP".to_vec();
-        let len = invalid_buf.len();
-        let dummy_peer: SocketAddr = match "127.0.0.1:9999".parse() {
+        let client_socket = match UdpSocket::bind("127.0.0.1:0").await {
+            Ok(sock) => sock,
+            Err(err) => panic!("Failed to bind client UDP socket: {err}"),
+        };
+        let client_addr = match client_socket.local_addr() {
             Ok(addr) => addr,
-            Err(err) => panic!("Failed to parse dummy peer: {err}"),
+            Err(err) => panic!("Failed to get local client address: {err}"),
         };
 
+        let mut invalid_buf = b"INVALID UDP SIP".to_vec();
+        let len = invalid_buf.len();
         let res = handle_udp_connection(
-            dummy_peer,
+            client_addr,
             &mut invalid_buf,
             len,
-            server_socket,
+            server_socket.clone(),
             sentrypeer_config,
             server_addr,
         )
         .await;
         assert!(res.is_ok());
+
+        // The invalid packet gets no reply, so the first one to arrive is
+        // for the valid request sent after it
+        let mut valid_buf = TEST_SIP_REQUEST.to_vec();
+        let len = valid_buf.len();
+        let res = handle_udp_connection(
+            client_addr,
+            &mut valid_buf,
+            len,
+            server_socket,
+            SentryPeerConfig {
+                p: sentrypeer_c_config,
+            },
+            server_addr,
+        )
+        .await;
+        assert!(res.is_ok());
+
+        let mut reply_buf = [0; 1024];
+        let reply_len = match client_socket.recv_from(&mut reply_buf).await {
+            Ok((len, _)) => len,
+            Err(err) => panic!("Client failed to receive UDP reply: {err}"),
+        };
+        let reply = String::from_utf8_lossy(&reply_buf[..reply_len]);
+        assert!(reply.contains("Call-ID: test-udp-call-id-5678@127.0.0.1\r\n"));
 
         unsafe {
             let mut conf_ptr = sentrypeer_c_config;
