@@ -15,10 +15,11 @@ use libc::c_int;
 use os_socketaddr::OsSocketAddr;
 use socket2::{Domain, Socket, Type};
 use std::ffi::CString;
+use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::os::raw::c_char;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use tokio::io::{AsyncWriteExt, WriteHalf};
 use tokio::net::TcpListener;
 use tokio::net::UdpSocket;
@@ -29,7 +30,6 @@ use crate::config::{SentryPeerConfig, create_certs, load_all_configs, load_certs
 use crate::tcp::handle_tcp_connection;
 use crate::tls::handle_tls_connection;
 use crate::udp::handle_udp_connection;
-use uuid::Uuid;
 
 // Our C FFI functions
 use crate::{sentrypeer_config, sip_log_event, sip_message_event_destroy, sip_message_event_new};
@@ -73,6 +73,16 @@ fn header_values<'a>(request: &'a str, header_name: &'a str) -> impl Iterator<It
                 .trim_matches(WSP);
             (!value.is_empty()).then_some(value)
         })
+}
+
+/// Keyed per process, so a To tag cannot be predicted from the request.
+static TAG_HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+/// A To tag that stays the same when the request is retransmitted
+/// (RFC 3261 §8.2.6.2).
+fn to_tag(via: &str, call_id: &str, from: &str, cseq: &str) -> String {
+    let hash = TAG_HASHER.hash_one((via, call_id, from, cseq));
+    format!("{:08x}", hash >> 32)
 }
 
 /// True if `to` has a `tag` parameter. Whitespace is allowed around `;` and `=`.
@@ -121,8 +131,7 @@ pub fn build_sip_reply(request: &[u8]) -> Option<Vec<u8>> {
 
     // A final response needs a To tag (RFC 3261 §8.2.6.2)
     if !to_has_tag(&to) {
-        let tag = Uuid::new_v4().to_string();
-        to.push_str(&format!(";tag={}", &tag[..8]));
+        to.push_str(&format!(";tag={}", to_tag(&via, &call_id, &from, &cseq)));
     }
 
     let reply = format!(
@@ -708,6 +717,19 @@ mod tests {
         assert!(build_sip_reply(b"\r\nACK sip:x SIP/2.0\r\n\r\n").is_none());
         assert!(build_sip_reply(b"SIP/2.0 200 OK\r\nCall-ID: a\r\n\r\n").is_none());
         assert!(build_sip_reply(b"sip/2.0 200 OK\r\nCall-ID: a\r\n\r\n").is_none());
+    }
+
+    #[test]
+    fn test_to_tag_is_stable_per_request() {
+        let invite = b"INVITE sip:x SIP/2.0\r\nVia: a\r\nCall-ID: b\r\nCSeq: 1 INVITE\r\n\r\n";
+        let other = b"INVITE sip:x SIP/2.0\r\nVia: a\r\nCall-ID: c\r\nCSeq: 1 INVITE\r\n\r\n";
+
+        // A retransmission gets the same tag, another request a new one
+        assert_eq!(reply_for(invite), reply_for(invite));
+        assert_ne!(
+            reply_for(invite),
+            reply_for(other).replace("Call-ID: c", "Call-ID: b")
+        );
     }
 
     #[test]

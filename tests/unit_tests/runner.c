@@ -80,6 +80,8 @@ int main(void)
 		cmocka_unit_test(test_sip_daemon),
 		cmocka_unit_test(
 			test_sip_send_reply_correlates_request_headers),
+		cmocka_unit_test(
+			test_sip_send_reply_to_tag_is_stable_per_request),
 		cmocka_unit_test(test_sip_send_reply_preserves_existing_to_tag),
 		cmocka_unit_test(test_sip_send_reply_header_edge_cases),
 		cmocka_unit_test(

@@ -34,6 +34,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
+#include <stdint.h>
 
 #include "conf.h"
 #include "utils.h"
@@ -284,6 +285,41 @@ static bool sip_extract_header_value(char const *packet, size_t packet_len,
 	return found;
 }
 
+static pthread_once_t to_tag_salt_once = PTHREAD_ONCE_INIT;
+static char to_tag_salt[UTILS_UUID_STRING_LEN];
+
+static void sip_to_tag_salt_init(void)
+{
+	util_uuid_generate_string(to_tag_salt);
+}
+
+// Mixes `field` and a separator into an FNV-1a hash
+static uint64_t sip_hash_field(uint64_t hash, char const *field)
+{
+	do {
+		hash ^= (unsigned char)*field;
+		hash *= 1099511628211ULL;
+	} while (*field++ != '\0');
+	return hash;
+}
+
+// Writes a To tag that stays the same when the request is retransmitted
+// (RFC 3261 §8.2.6.2). It is salted per process, so it cannot be predicted
+// from the request.
+static void sip_to_tag(char const *via, char const *call_id, char const *from,
+		       char const *cseq, char *out, size_t out_len)
+{
+	pthread_once(&to_tag_salt_once, sip_to_tag_salt_init);
+
+	uint64_t hash = 14695981039346656037ULL;
+	hash = sip_hash_field(hash, to_tag_salt);
+	hash = sip_hash_field(hash, via);
+	hash = sip_hash_field(hash, call_id);
+	hash = sip_hash_field(hash, from);
+	hash = sip_hash_field(hash, cseq);
+	snprintf(out, out_len, "%08x", (unsigned int)(hash >> 32));
+}
+
 // True if `to` has a tag parameter: ";" SWS "tag" SWS "=" (RFC 3261 §25.1)
 static bool sip_to_has_tag(char const *to)
 {
@@ -310,7 +346,7 @@ int sip_send_reply(sentrypeer_config const *config,
 	char to[256] = "<sip:asterisk@127.0.0.1>";
 	char call_id[256] = "1179563087@127.0.0.1";
 	char cseq[64] = "1 OPTIONS";
-	char to_tag[UTILS_UUID_STRING_LEN] = { 0 };
+	char to_tag[9] = { 0 };
 	char reply[2048];
 
 	// An ACK or a SIP response is never answered (RFC 3261 §17.2.1). The SIP
@@ -349,9 +385,8 @@ int sip_send_reply(sentrypeer_config const *config,
 
 	// A final response needs a To-tag (RFC 3261 §8.2.6.2)
 	if (!sip_to_has_tag(to)) {
-		char uuid_string[UTILS_UUID_STRING_LEN];
-		util_uuid_generate_string(uuid_string);
-		snprintf(to_tag, sizeof(to_tag), "%.8s", uuid_string);
+		sip_to_tag(via_lines, call_id, from, cseq, to_tag,
+			   sizeof(to_tag));
 	}
 
 	int reply_len = snprintf(

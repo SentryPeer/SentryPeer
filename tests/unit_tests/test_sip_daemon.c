@@ -131,6 +131,33 @@ void test_sip_send_reply_correlates_request_headers(void **state)
 	assert_string_equal(reply + len - 4, "\r\n\r\n");
 }
 
+void test_sip_send_reply_to_tag_is_stable_per_request(void **state)
+{
+	(void)state; /* unused */
+
+	char const invite[] = "INVITE sip:x SIP/2.0\r\nTo: t\r\nCall-ID: b\r\n"
+			      "CSeq: 1 INVITE\r\n\r\n";
+	char const other[] = "INVITE sip:x SIP/2.0\r\nTo: t\r\nCall-ID: c\r\n"
+			     "CSeq: 1 INVITE\r\n\r\n";
+	char first[2048] = { 0 };
+	char again[2048] = { 0 };
+	char different[2048] = { 0 };
+
+	send_reply_roundtrip(invite, strlen(invite), first, sizeof(first));
+	send_reply_roundtrip(invite, strlen(invite), again, sizeof(again));
+	send_reply_roundtrip(other, strlen(other), different,
+			     sizeof(different));
+
+	// A retransmission gets the same tag, another request a new one
+	char const *first_tag = strstr(first, "To: t;tag=");
+	char const *different_tag = strstr(different, "To: t;tag=");
+	assert_non_null(first_tag);
+	assert_non_null(different_tag);
+	assert_string_equal(first, again);
+	assert_memory_not_equal(first_tag, different_tag,
+				strlen("To: t;tag=") + 8);
+}
+
 void test_sip_send_reply_preserves_existing_to_tag(void **state)
 {
 	(void)state; /* unused */
