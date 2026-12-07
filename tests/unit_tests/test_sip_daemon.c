@@ -160,6 +160,11 @@ void test_sip_send_reply_header_edge_cases(void **state)
 	assert_reply_contains("OPTIONS * SIP/2.0\r\nCall-ID: star\r\n\r\n",
 			      "Call-ID: star\r\n");
 
+	// Every Via is echoed, in order
+	assert_reply_contains(
+		"OPTIONS sip:x SIP/2.0\r\nVia: a\r\nVia: b\r\n\r\n",
+		"\r\nVia: a\r\nVia: b\r\nCall-ID: ");
+
 	// A header in the body is not echoed
 	char const in_body[] = "OPTIONS sip:x SIP/2.0\r\nVia: v\r\n\r\n"
 			       "Call-ID: body\r\n";

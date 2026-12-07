@@ -187,12 +187,12 @@ int sip_log_event(sentrypeer_config *config, const sip_message_event *sip_event)
 	return EXIT_SUCCESS;
 }
 
-// Copies the value of the first `header_name` header in `packet` into `out`.
-// The daemon's copy of the packet can be shorter than `packet_len`, so stop
-// at its first NUL.
+// Copies the value of the `nth` (from 0) `header_name` header in `packet`
+// into `out`, skipping empty ones. The daemon's copy of the packet can be
+// shorter than `packet_len`, so stop at its first NUL.
 static bool sip_extract_header_value(char const *packet, size_t packet_len,
-				     char const *header_name, char *out,
-				     size_t out_len)
+				     char const *header_name, size_t nth,
+				     char *out, size_t out_len)
 {
 	assert(packet);
 	assert(header_name);
@@ -232,17 +232,15 @@ static bool sip_extract_header_value(char const *packet, size_t packet_len,
 					p[value_len - 1] == '\t')) {
 					value_len--;
 				}
-				// Empty means missing, so the default is used
-				if (value_len == 0) {
+				if (value_len > 0 && nth-- == 0) {
+					if (value_len >= out_len) {
+						value_len = out_len - 1;
+					}
+					memcpy(out, p, value_len);
+					out[value_len] = '\0';
+					found = true;
 					break;
 				}
-				if (value_len >= out_len) {
-					value_len = out_len - 1;
-				}
-				memcpy(out, p, value_len);
-				out[value_len] = '\0';
-				found = true;
-				break;
 			}
 		}
 
@@ -275,7 +273,9 @@ static bool sip_to_has_tag(char const *to)
 int sip_send_reply(sentrypeer_config const *config,
 		   sip_message_event const *sip_event)
 {
-	char via[256] = "SIP/2.0/UDP 127.0.0.1:56940";
+	char via[256];
+	char via_lines[512] = "Via: SIP/2.0/UDP 127.0.0.1:56940\r\n";
+	size_t via_len = 0;
 	char from[256] = "<sip:sipsak@127.0.0.1>;tag=464eb44f";
 	char to[256] = "<sip:asterisk@127.0.0.1>";
 	char call_id[256] = "1179563087@127.0.0.1";
@@ -283,16 +283,28 @@ int sip_send_reply(sentrypeer_config const *config,
 	char to_tag[UTILS_UUID_STRING_LEN] = { 0 };
 	char reply[2048];
 
+	// Echo every Via in order (RFC 3261 §8.2.6.2), as many as fit
+	for (size_t n = 0;
+	     sip_extract_header_value(sip_event->packet, sip_event->packet_len,
+				      "Via", n, via, sizeof(via));
+	     n++) {
+		size_t space = sizeof(via_lines) - via_len;
+		int written = snprintf(via_lines + via_len, space,
+				       "Via: %s\r\n", via);
+		if (written < 0 || (size_t)written >= space) {
+			via_lines[via_len] = '\0';
+			break;
+		}
+		via_len += (size_t)written;
+	}
 	sip_extract_header_value(sip_event->packet, sip_event->packet_len,
-				 "Via", via, sizeof(via));
-	sip_extract_header_value(sip_event->packet, sip_event->packet_len,
-				 "From", from, sizeof(from));
+				 "From", 0, from, sizeof(from));
 	sip_extract_header_value(sip_event->packet, sip_event->packet_len, "To",
-				 to, sizeof(to));
+				 0, to, sizeof(to));
 	sip_extract_header_value(sip_event->packet, sip_event->packet_len,
-				 "Call-ID", call_id, sizeof(call_id));
+				 "Call-ID", 0, call_id, sizeof(call_id));
 	sip_extract_header_value(sip_event->packet, sip_event->packet_len,
-				 "CSeq", cseq, sizeof(cseq));
+				 "CSeq", 0, cseq, sizeof(cseq));
 
 	// A final response needs a To-tag (RFC 3261 §8.2.6.2)
 	if (!sip_to_has_tag(to)) {
@@ -304,7 +316,7 @@ int sip_send_reply(sentrypeer_config const *config,
 	int reply_len = snprintf(
 		reply, sizeof(reply),
 		"SIP/2.0 200 OK\r\n"
-		"Via: %s\r\n"
+		"%s"
 		"Call-ID: %s\r\n"
 		"From: %s\r\n"
 		"To: %s%s%s\r\n"
@@ -316,7 +328,7 @@ int sip_send_reply(sentrypeer_config const *config,
 		"Accept-Language: en\r\n"
 		"Server: FPBX-17.0.32(22.6.0)\r\n"
 		"Content-Length:  0\r\n\r\n",
-		via, call_id, from, to, to_tag[0] != '\0' ? ";tag=" : "",
+		via_lines, call_id, from, to, to_tag[0] != '\0' ? ";tag=" : "",
 		to_tag, cseq);
 
 	if (reply_len < 0 || (size_t)reply_len >= sizeof(reply)) {

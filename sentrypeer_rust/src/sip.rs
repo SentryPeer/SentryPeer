@@ -36,28 +36,27 @@ use crate::{sentrypeer_config, sip_log_event, sip_message_event_destroy, sip_mes
 
 const WSP: [char; 2] = [' ', '\t'];
 
-/// Value of the first `header_name` header, or `None` if it is absent or empty.
-/// The headers end at the first blank line, so the body is never searched.
-fn extract_header_value(request: &str, header_name: &str) -> Option<String> {
+/// Non-empty values of every `header_name` header, in order. The headers end
+/// at the first blank line, so the body is never searched.
+fn header_values<'a>(request: &'a str, header_name: &'a str) -> impl Iterator<Item = &'a str> {
     // Leading CRLFs are allowed (RFC 3261 §7.5)
-    for line in request.split("\r\n").skip_while(|l| l.is_empty()) {
-        if line.is_empty() {
-            break;
-        }
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        if name.trim_end_matches(WSP).eq_ignore_ascii_case(header_name) {
+    request
+        .split("\r\n")
+        .skip_while(|l| l.is_empty())
+        .take_while(|l| !l.is_empty())
+        .filter_map(move |line| {
+            let (name, value) = line.split_once(':')?;
+            if !name.trim_end_matches(WSP).eq_ignore_ascii_case(header_name) {
+                return None;
+            }
             // A stray CR, LF or NUL ends the value
             let value = value
                 .split(['\r', '\n', '\0'])
                 .next()
                 .unwrap_or_default()
                 .trim_matches(WSP);
-            return (!value.is_empty()).then(|| value.to_string());
-        }
-    }
-    None
+            (!value.is_empty()).then_some(value)
+        })
 }
 
 /// True if `to` has a `tag` parameter. Whitespace is allowed around `;` and `=`.
@@ -76,10 +75,19 @@ fn to_has_tag(to: &str) -> bool {
 pub fn build_sip_reply(request: &[u8]) -> Vec<u8> {
     let request = String::from_utf8_lossy(request);
     let header = |name: &str, default: &str| {
-        extract_header_value(&request, name).unwrap_or_else(|| default.to_string())
+        header_values(&request, name)
+            .next()
+            .unwrap_or(default)
+            .to_string()
     };
 
-    let via = header("Via", "SIP/2.0/UDP 127.0.0.1:56940");
+    // Every Via is echoed, in order (RFC 3261 §8.2.6.2)
+    let mut via: String = header_values(&request, "Via")
+        .map(|v| format!("Via: {v}\r\n"))
+        .collect();
+    if via.is_empty() {
+        via.push_str("Via: SIP/2.0/UDP 127.0.0.1:56940\r\n");
+    }
     let from = header("From", "<sip:sipsak@127.0.0.1>;tag=464eb44f");
     let mut to = header("To", "<sip:asterisk@127.0.0.1>");
     let call_id = header("Call-ID", "1179563087@127.0.0.1");
@@ -93,7 +101,7 @@ pub fn build_sip_reply(request: &[u8]) -> Vec<u8> {
 
     format!(
         "SIP/2.0 200 OK\r\n\
-         Via: {via}\r\n\
+         {via}\
          Call-ID: {call_id}\r\n\
          From: {from}\r\n\
          To: {to}\r\n\
@@ -697,6 +705,10 @@ mod tests {
         for (headers, line) in echoed {
             assert!(reply_with(headers).contains(line), "{headers:?}");
         }
+
+        // Every Via is echoed, in order
+        let reply = reply_with("Via: a\r\nVia: b\r\n");
+        assert!(reply.contains("\r\nVia: a\r\nVia: b\r\nCall-ID: "));
 
         // A header in the body, and empty or blank values, fall back
         for headers in [
