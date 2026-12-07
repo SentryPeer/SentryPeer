@@ -36,6 +36,11 @@ use crate::{sentrypeer_config, sip_log_event, sip_message_event_destroy, sip_mes
 
 const WSP: [char; 2] = [' ', '\t'];
 
+// Echo limits in bytes. The C path has the same ones.
+const MAX_VALUE_LEN: usize = 255;
+const MAX_CSEQ_LEN: usize = 63;
+const MAX_VIA_LINES_LEN: usize = 511;
+
 /// Compact form of a header name (RFC 3261 §7.3.3), or `None` if it has none.
 fn compact_form(header_name: &str) -> Option<&'static str> {
     match header_name {
@@ -112,24 +117,33 @@ pub fn build_sip_reply(request: &[u8]) -> Option<Vec<u8>> {
     if start_line.starts_with("ACK ") || is_response {
         return None;
     }
-    let header = |name: &str, default: &str| {
+    // A truncated value would not match the request, so an over-long one
+    // gets the default
+    let header = |name: &str, max_len: usize, default: &str| {
         header_values(&request, name)
             .next()
+            .filter(|v| v.len() <= max_len)
             .unwrap_or(default)
             .to_string()
     };
 
-    // Every Via is echoed, in order (RFC 3261 §8.2.6.2)
-    let mut via: String = header_values(&request, "Via")
-        .map(|v| format!("Via: {v}\r\n"))
-        .collect();
+    // Echo the Vias in order (RFC 3261 §8.2.6.2) up to the first that does
+    // not fit
+    let mut via = String::new();
+    for value in header_values(&request, "Via") {
+        let line = format!("Via: {value}\r\n");
+        if value.len() > MAX_VALUE_LEN || via.len() + line.len() > MAX_VIA_LINES_LEN {
+            break;
+        }
+        via.push_str(&line);
+    }
     if via.is_empty() {
         via.push_str("Via: SIP/2.0/UDP 127.0.0.1:56940\r\n");
     }
-    let from = header("From", "<sip:sipsak@127.0.0.1>;tag=464eb44f");
-    let mut to = header("To", "<sip:asterisk@127.0.0.1>");
-    let call_id = header("Call-ID", "1179563087@127.0.0.1");
-    let cseq = header("CSeq", "1 OPTIONS");
+    let from = header("From", MAX_VALUE_LEN, "<sip:sipsak@127.0.0.1>;tag=464eb44f");
+    let mut to = header("To", MAX_VALUE_LEN, "<sip:asterisk@127.0.0.1>");
+    let call_id = header("Call-ID", MAX_VALUE_LEN, "1179563087@127.0.0.1");
+    let cseq = header("CSeq", MAX_CSEQ_LEN, "1 OPTIONS");
 
     // A final response needs a To tag (RFC 3261 §8.2.6.2)
     if !to_has_tag(&to) {
@@ -719,6 +733,54 @@ mod tests {
         assert!(build_sip_reply(b"\r\nACK sip:x SIP/2.0\r\n\r\n").is_none());
         assert!(build_sip_reply(b"SIP/2.0 200 OK\r\nCall-ID: a\r\n\r\n").is_none());
         assert!(build_sip_reply(b"sip/2.0 200 OK\r\nCall-ID: a\r\n\r\n").is_none());
+    }
+
+    #[test]
+    fn test_reply_value_limits() {
+        let a = |len: usize| "a".repeat(len);
+
+        // A value at the limit is echoed, one byte over gets the default
+        let fields = [
+            (
+                "From",
+                MAX_VALUE_LEN,
+                "\r\n",
+                "From: <sip:sipsak@127.0.0.1>;tag=464eb44f\r\n",
+            ),
+            (
+                "To",
+                MAX_VALUE_LEN,
+                ";tag=",
+                "To: <sip:asterisk@127.0.0.1>;tag=",
+            ),
+            (
+                "Call-ID",
+                MAX_VALUE_LEN,
+                "\r\n",
+                "Call-ID: 1179563087@127.0.0.1\r\n",
+            ),
+            ("CSeq", MAX_CSEQ_LEN, "\r\n", "CSeq: 1 OPTIONS\r\n"),
+        ];
+        for (name, limit, end, default) in fields {
+            let reply = reply_with(&format!("{name}: {}\r\n", a(limit)));
+            assert!(
+                reply.contains(&format!("\r\n{name}: {}{end}", a(limit))),
+                "{name}"
+            );
+            let reply = reply_with(&format!("{name}: {}\r\n", a(limit + 1)));
+            assert!(reply.contains(default), "{name}");
+        }
+
+        // Via lines of 255 + 256 bytes fill the limit exactly
+        let (first, second) = (a(248), a(249));
+        let reply = reply_with(&format!("Via: {first}\r\nVia: {second}\r\n"));
+        assert!(reply.contains(&format!("\r\nVia: {first}\r\nVia: {second}\r\nCall-ID: ")));
+        // One byte more and the second no longer fits
+        let reply = reply_with(&format!("Via: {first}\r\nVia: {second}a\r\n"));
+        assert!(reply.contains(&format!("\r\nVia: {first}\r\nCall-ID: ")));
+        // An over-long first Via gets the default, not the next Via
+        let reply = reply_with(&format!("Via: {}\r\nVia: b\r\n", a(MAX_VALUE_LEN + 1)));
+        assert!(reply.contains("\r\nVia: SIP/2.0/UDP 127.0.0.1:56940\r\nCall-ID: "));
     }
 
     #[test]

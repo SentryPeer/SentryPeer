@@ -141,6 +141,80 @@ void test_sip_send_reply_correlates_request_headers(void **state)
 	assert_string_equal(reply + len - 4, "\r\n\r\n");
 }
 
+// Appends "<name>: " and `len` bytes of 'a' to `out`, without a line ending
+static void append_header(char *out, char const *name, size_t len)
+{
+	size_t used = strlen(out);
+	used += (size_t)sprintf(out + used, "%s: ", name);
+	memset(out + used, 'a', len);
+	out[used + len] = '\0';
+}
+
+void test_sip_send_reply_value_limits(void **state)
+{
+	(void)state; /* unused */
+
+	// A value at the limit is echoed, one byte over gets the default
+	struct {
+		char const *name;
+		size_t limit;
+		char const *end;
+		char const *fallback;
+	} fields[] = {
+		{ "From", 255, "\r\n",
+		  "From: <sip:sipsak@127.0.0.1>;tag=464eb44f\r\n" },
+		{ "To", 255, ";tag=", "To: <sip:asterisk@127.0.0.1>;tag=" },
+		{ "Call-ID", 255, "\r\n", "Call-ID: 1179563087@127.0.0.1\r\n" },
+		{ "CSeq", 63, "\r\n", "CSeq: 1 OPTIONS\r\n" },
+	};
+	char request[1024];
+	char expected[1024];
+
+	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+		strcpy(request, "OPTIONS sip:x SIP/2.0\r\n");
+		append_header(request, fields[i].name, fields[i].limit);
+		strcat(request, "\r\n\r\n");
+		strcpy(expected, "\r\n");
+		append_header(expected, fields[i].name, fields[i].limit);
+		strcat(expected, fields[i].end);
+		assert_reply_contains(request, expected);
+
+		strcpy(request, "OPTIONS sip:x SIP/2.0\r\n");
+		append_header(request, fields[i].name, fields[i].limit + 1);
+		strcat(request, "\r\n\r\n");
+		assert_reply_contains(request, fields[i].fallback);
+	}
+
+	// Via lines of 255 + 256 bytes fill the limit exactly
+	strcpy(request, "OPTIONS sip:x SIP/2.0\r\n");
+	append_header(request, "Via", 248);
+	strcat(request, "\r\n");
+	strcpy(expected, request + strlen("OPTIONS sip:x SIP/2.0"));
+	append_header(request, "Via", 249);
+	strcat(request, "\r\n\r\n");
+	append_header(expected, "Via", 249);
+	strcat(expected, "\r\nCall-ID: ");
+	assert_reply_contains(request, expected);
+
+	// One byte more and the second no longer fits
+	strcpy(request, "OPTIONS sip:x SIP/2.0\r\n");
+	append_header(request, "Via", 248);
+	strcat(request, "\r\n");
+	strcpy(expected, request + strlen("OPTIONS sip:x SIP/2.0"));
+	append_header(request, "Via", 250);
+	strcat(request, "\r\n\r\n");
+	strcat(expected, "Call-ID: ");
+	assert_reply_contains(request, expected);
+
+	// An over-long first Via gets the default, not the next Via
+	strcpy(request, "OPTIONS sip:x SIP/2.0\r\n");
+	append_header(request, "Via", 256);
+	strcat(request, "\r\nVia: b\r\n\r\n");
+	assert_reply_contains(request,
+			      "\r\nVia: SIP/2.0/UDP 127.0.0.1:56940\r\n"
+			      "Call-ID: ");
+}
+
 void test_sip_send_reply_to_tag_is_stable_per_request(void **state)
 {
 	(void)state; /* unused */

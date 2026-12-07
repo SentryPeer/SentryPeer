@@ -220,9 +220,9 @@ static char *sip_after_header_name(char *line, char const *name)
 }
 
 // Copies the value of the `nth` (from 0) `header_name` header in `packet`
-// into `out`, skipping empty ones. The compact form of the name also matches.
-// The daemon's copy of the packet can be shorter than `packet_len`, so stop
-// at its first NUL.
+// into `out`, skipping empty ones. A value that does not fit is not copied.
+// The compact form of the name also matches. The daemon's copy of the packet
+// can be shorter than `packet_len`, so stop at its first NUL.
 static bool sip_extract_header_value(char const *packet, size_t packet_len,
 				     char const *header_name, size_t nth,
 				     char *out, size_t out_len)
@@ -265,12 +265,12 @@ static bool sip_extract_header_value(char const *packet, size_t packet_len,
 				value_len--;
 			}
 			if (value_len > 0 && nth-- == 0) {
-				if (value_len >= out_len) {
-					value_len = out_len - 1;
+				// A truncated value would not match the request
+				if (value_len < out_len) {
+					memcpy(out, p, value_len);
+					out[value_len] = '\0';
+					found = true;
 				}
-				memcpy(out, p, value_len);
-				out[value_len] = '\0';
-				found = true;
 				break;
 			}
 		}
@@ -339,6 +339,7 @@ static bool sip_to_has_tag(char const *to)
 int sip_send_reply(sentrypeer_config const *config,
 		   sip_message_event const *sip_event)
 {
+	// The buffer sizes are the echo limits. The Rust path has the same ones.
 	char via[256];
 	char via_lines[512] = "Via: SIP/2.0/UDP 127.0.0.1:56940\r\n";
 	size_t via_len = 0;
@@ -360,7 +361,8 @@ int sip_send_reply(sentrypeer_config const *config,
 		return EXIT_SUCCESS;
 	}
 
-	// Echo every Via in order (RFC 3261 §8.2.6.2), as many as fit
+	// Echo the Vias in order (RFC 3261 §8.2.6.2) up to the first that does
+	// not fit
 	for (size_t n = 0;
 	     sip_extract_header_value(sip_event->packet, sip_event->packet_len,
 				      "Via", n, via, sizeof(via));
