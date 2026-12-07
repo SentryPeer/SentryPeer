@@ -426,12 +426,9 @@ int sip_send_reply(sentrypeer_config const *config,
 		via_lines, call_id, from, to, to_tag[0] != '\0' ? ";tag=" : "",
 		to_tag, cseq);
 
-	if (reply_len < 0 || (size_t)reply_len >= sizeof(reply)) {
-		if (config->debug_mode || config->verbose_mode) {
-			fprintf(stderr, "SIP reply too large for buffer.\n");
-		}
-		return EXIT_FAILURE;
-	}
+	// At most 1940 bytes: 588 fixed, 511 of Via lines, three values of 255,
+	// a 13 byte tag and a CSeq of 63
+	assert(reply_len > 0 && (size_t)reply_len < sizeof(reply));
 
 	long bytes_sent =
 		sendto(sip_event->socket, reply, (size_t)reply_len, 0,

@@ -81,6 +81,7 @@ int main(void)
 		cmocka_unit_test(
 			test_sip_send_reply_correlates_request_headers),
 		cmocka_unit_test(test_sip_send_reply_value_limits),
+		cmocka_unit_test(test_sip_send_reply_largest_reply_fits),
 		cmocka_unit_test(
 			test_sip_send_reply_to_tag_is_stable_per_request),
 		cmocka_unit_test(test_sip_send_reply_to_tag_detection),

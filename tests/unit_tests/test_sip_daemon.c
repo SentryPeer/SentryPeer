@@ -225,6 +225,32 @@ void test_sip_send_reply_value_limits(void **state)
 	}
 }
 
+void test_sip_send_reply_largest_reply_fits(void **state)
+{
+	(void)state; /* unused */
+
+	// Every echoed field at its limit, and a To tag to add
+	char request[2048] = "OPTIONS sip:x SIP/2.0\r\n";
+	char reply[2048];
+
+	append_header(request, "Via", 'a', 248);
+	strcat(request, "\r\n");
+	append_header(request, "Via", 'a', 249);
+	strcat(request, "\r\n");
+	append_header(request, "From", 'a', 255);
+	strcat(request, "\r\n");
+	append_header(request, "To", 'a', 255);
+	strcat(request, "\r\n");
+	append_header(request, "Call-ID", 'a', 255);
+	strcat(request, "\r\n");
+	append_header(request, "CSeq", 'a', 63);
+	strcat(request, "\r\n\r\n");
+
+	send_reply_roundtrip(request, strlen(request), reply, sizeof(reply));
+	assert_int_equal(strlen(reply), 1940);
+	assert_string_equal(reply + 1940 - 4, "\r\n\r\n");
+}
+
 void test_sip_send_reply_to_tag_is_stable_per_request(void **state)
 {
 	(void)state; /* unused */

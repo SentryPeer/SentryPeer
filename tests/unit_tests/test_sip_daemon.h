@@ -17,6 +17,7 @@
 void test_sip_daemon(void **state);
 void test_sip_send_reply_correlates_request_headers(void **state);
 void test_sip_send_reply_value_limits(void **state);
+void test_sip_send_reply_largest_reply_fits(void **state);
 void test_sip_send_reply_to_tag_is_stable_per_request(void **state);
 void test_sip_send_reply_to_tag_detection(void **state);
 void test_sip_send_reply_header_edge_cases(void **state);
