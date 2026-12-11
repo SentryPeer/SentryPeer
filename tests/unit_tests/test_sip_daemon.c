@@ -362,6 +362,64 @@ void test_sip_send_reply_header_edge_cases(void **state)
 	assert_null(strstr(reply, "Content-Length: 999"));
 }
 
+void test_sip_send_reply_unfolds_headers(void **state)
+{
+	(void)state; /* unused */
+
+	char const request[] =
+		"OPTIONS sip:x SIP/2.0\r\n"
+		"Subject: x\r\n To: <sip:fake@example.com>\r\n"
+		"From: <sip:probe@example.com>  \r\n\t;tag=from-tag\r\n"
+		"To: <sip:service@example.com>\r\n ;tag=to-tag\r\n"
+		"Call-ID:\r\n abc\r\n"
+		"CSeq: 7\r\n \r\n\tOPTIONS\r\n\r\n";
+	char reply[2048];
+
+	send_reply_roundtrip(request, strlen(request), reply, sizeof(reply));
+
+	assert_non_null(strstr(
+		reply, "From: <sip:probe@example.com> ;tag=from-tag\r\n"));
+	assert_non_null(
+		strstr(reply, "To: <sip:service@example.com> ;tag=to-tag\r\n"));
+	assert_non_null(strstr(reply, "Call-ID: abc\r\n"));
+	assert_non_null(strstr(reply, "CSeq: 7 OPTIONS\r\n"));
+	assert_null(strstr(reply, "fake"));
+
+	// A stray CR or LF ends the value, continuations included
+	char const stray[] =
+		"OPTIONS sip:x SIP/2.0\r\n"
+		"From: <sip:a@example.com>\nx\r\n ;tag=bad\r\n"
+		"To: <sip:b@example.com>\r\n ;x=1\ry\r\n ;tag=bad\r\n"
+		"Call-ID: c\r\n\r\n";
+
+	send_reply_roundtrip(stray, strlen(stray), reply, sizeof(reply));
+
+	assert_non_null(strstr(reply, "From: <sip:a@example.com>\r\n"));
+	assert_non_null(strstr(reply, "To: <sip:b@example.com> ;x=1;tag="));
+	assert_null(strstr(reply, ";tag=bad\r\n"));
+
+	// The limit counts the whole unfolded From value, here 227 + 28 bytes
+	char const addr[] = " <sip:x@example.com>;tag=t";
+	char name[228];
+	char folded[512];
+	char expected[512];
+
+	memset(name, 'a', sizeof(name));
+	snprintf(folded, sizeof(folded),
+		 "OPTIONS sip:x SIP/2.0\r\nFrom: \"%.227s\"\r\n%s\r\n\r\n",
+		 name, addr);
+	snprintf(expected, sizeof(expected), "\r\nFrom: \"%.227s\"%s\r\n", name,
+		 addr);
+	assert_int_equal(strlen(expected), strlen("\r\nFrom: \r\n") + 255);
+	assert_reply_contains(folded, expected);
+
+	// One byte over means no reply
+	snprintf(folded, sizeof(folded),
+		 "OPTIONS sip:x SIP/2.0\r\nFrom: \"%.228s\"\r\n%s\r\n\r\n",
+		 name, addr);
+	assert_no_reply(folded);
+}
+
 void test_sip_send_reply_unanswered_packets(void **state)
 {
 	(void)state; /* unused */

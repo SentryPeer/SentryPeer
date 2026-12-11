@@ -84,32 +84,58 @@ fn compact_form(header_name: &str) -> Option<&'static str> {
     }
 }
 
-/// Non-empty values of every `header_name` header, in order. The compact form
-/// of the name also matches. The headers end at the first blank line, so the
-/// body is never searched.
-fn header_values<'a>(request: &'a [u8], header_name: &'a str) -> impl Iterator<Item = &'a [u8]> {
+/// Non-empty values of every `header_name` header, in order. Folded lines are
+/// joined with one space. The compact form of the name also matches.
+fn header_values(request: &[u8], header_name: &str) -> Vec<Vec<u8>> {
     let compact = compact_form(header_name);
     // Leading CRLFs are allowed (RFC 3261 §7.5)
-    crlf_lines(request)
+    let lines: Vec<_> = crlf_lines(request)
         .skip_while(|l| l.is_empty())
         .take_while(|l| !l.is_empty())
-        .filter_map(move |line| {
-            let colon = line.iter().position(|&b| b == b':')?;
-            let (name, value) = line.split_at(colon);
-            let name = trim_wsp_end(name);
-            if !name.eq_ignore_ascii_case(header_name.as_bytes())
-                && !compact.is_some_and(|c| name.eq_ignore_ascii_case(c.as_bytes()))
-            {
-                return None;
+        .collect();
+    let mut values = Vec::new();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+        i += 1;
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let (name, value) = line.split_at(colon);
+        let name = trim_wsp_end(name);
+        if !name.eq_ignore_ascii_case(header_name.as_bytes())
+            && !compact.is_some_and(|c| name.eq_ignore_ascii_case(c.as_bytes()))
+        {
+            continue;
+        }
+        let mut unfolded = Vec::new();
+        let mut ended = false;
+        let mut piece = value.get(1..).unwrap_or_default();
+        loop {
+            // A stray CR or LF ends the whole value
+            if !ended {
+                let end = piece.iter().position(|b| matches!(b, b'\r' | b'\n'));
+                ended = end.is_some();
+                let piece = trim_wsp_end(trim_wsp_start(&piece[..end.unwrap_or(piece.len())]));
+                if !unfolded.is_empty() && !piece.is_empty() {
+                    unfolded.push(b' ');
+                }
+                unfolded.extend_from_slice(piece);
             }
-            // A stray CR or LF ends the value
-            let value = value
-                .get(1..)?
-                .split(|b| matches!(b, b'\r' | b'\n'))
-                .next()?;
-            let value = trim_wsp_end(trim_wsp_start(value));
-            (!value.is_empty()).then_some(value)
-        })
+            match lines.get(i) {
+                Some(next) if matches!(next.first(), Some(b' ' | b'\t')) => {
+                    piece = next;
+                    i += 1;
+                }
+                _ => break,
+            }
+        }
+        if !unfolded.is_empty() {
+            values.push(unfolded);
+        }
+    }
+    values
 }
 
 /// Keyed per process, so tags differ between runs.
@@ -179,17 +205,18 @@ pub fn build_sip_reply(request: &[u8]) -> Option<Vec<u8>> {
     let header = |name: &'static str, max_len: usize, default: &'static str| match header_values(
         request, name,
     )
+    .into_iter()
     .next()
     {
         Some(value) if value.len() > max_len => None,
         Some(value) => Some(value),
-        None => Some(default.as_bytes()),
+        None => Some(default.as_bytes().to_vec()),
     };
 
     // Echo the Vias in order (RFC 3261 §8.2.6.2)
     let mut via = Vec::new();
     for value in header_values(request, "Via") {
-        let line = [b"Via: ", value, b"\r\n"].concat();
+        let line = [b"Via: ", value.as_slice(), b"\r\n"].concat();
         if value.len() > MAX_VALUE_LEN || via.len() + line.len() > MAX_VIA_LINES_LEN {
             return None;
         }
@@ -204,10 +231,10 @@ pub fn build_sip_reply(request: &[u8]) -> Option<Vec<u8>> {
     let cseq = header("CSeq", MAX_CSEQ_LEN, "1 OPTIONS")?;
 
     // A final response needs a To tag (RFC 3261 §8.2.6.2)
-    let tag = if to_has_tag(to) {
+    let tag = if to_has_tag(&to) {
         String::new()
     } else {
-        format!(";tag={}", to_tag(&via, call_id, from, cseq))
+        format!(";tag={}", to_tag(&via, &call_id, &from, &cseq))
     };
 
     Some(
@@ -215,14 +242,14 @@ pub fn build_sip_reply(request: &[u8]) -> Option<Vec<u8>> {
             b"SIP/2.0 200 OK\r\n",
             via.as_slice(),
             b"Call-ID: ",
-            call_id,
+            &call_id,
             b"\r\nFrom: ",
-            from,
+            &from,
             b"\r\nTo: ",
-            to,
+            &to,
             tag.as_bytes(),
             b"\r\nCSeq: ",
-            cseq,
+            &cseq,
             b"\r\n",
             REPLY_TAIL.as_bytes(),
         ]
@@ -941,6 +968,51 @@ mod tests {
         assert!(reply.contains("Call-ID: a\r\n"));
         let reply = reply_for(b"OPTIONS * SIP/2.0\r\nCall-ID: c\r\n\r\n");
         assert!(reply.contains("Call-ID: c\r\n"));
+    }
+
+    #[test]
+    fn test_reply_unfolds_headers() {
+        let reply = reply_with(
+            "Subject: x\r\n To: <sip:fake@example.com>\r\n\
+             From: <sip:probe@example.com>  \r\n\t;tag=from-tag\r\n\
+             To: <sip:service@example.com>\r\n ;tag=to-tag\r\n\
+             Call-ID:\r\n abc\r\n\
+             CSeq: 7\r\n \r\n\tOPTIONS\r\n",
+        );
+
+        assert!(reply.contains("From: <sip:probe@example.com> ;tag=from-tag\r\n"));
+        assert!(reply.contains("To: <sip:service@example.com> ;tag=to-tag\r\n"));
+        assert!(reply.contains("Call-ID: abc\r\n"));
+        assert!(reply.contains("CSeq: 7 OPTIONS\r\n"));
+        assert!(!reply.contains("fake"));
+
+        // A stray CR or LF ends the value, continuations included
+        let reply = reply_with(
+            "From: <sip:a@example.com>\nx\r\n ;tag=bad\r\n\
+             To: <sip:b@example.com>\r\n ;x=1\ry\r\n ;tag=bad\r\n\
+             Call-ID: c\r\n",
+        );
+
+        assert!(reply.contains("From: <sip:a@example.com>\r\n"));
+        assert!(reply.contains("To: <sip:b@example.com> ;x=1;tag="));
+        assert!(!reply.contains(";tag=bad\r\n"));
+
+        // The limit counts the whole unfolded From value, here 227 + 28 bytes
+        let from = |len: usize| {
+            let name = "a".repeat(len);
+            let addr = " <sip:x@example.com>;tag=t";
+            (
+                format!("From: \"{name}\"\r\n{addr}\r\n"),
+                format!("\"{name}\"{addr}"),
+            )
+        };
+        let (header, value) = from(227);
+        assert_eq!(value.len(), MAX_VALUE_LEN);
+        assert!(reply_with(&header).contains(&format!("\r\nFrom: {value}\r\n")));
+
+        // One byte over means no reply
+        let request = format!("OPTIONS sip:x SIP/2.0\r\n{}\r\n", from(228).0);
+        assert!(build_sip_reply(request.as_bytes()).is_none());
     }
 
     #[test]

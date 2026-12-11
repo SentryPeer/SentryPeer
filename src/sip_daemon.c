@@ -225,6 +225,24 @@ enum sip_header_result {
 	SIP_HEADER_TOO_LONG,
 };
 
+// Joins folded lines of `value` with one space (RFC 3261 §7.3.1)
+static void sip_unfold_header_value(char *value)
+{
+	char *fold = value;
+
+	while ((fold = strstr(fold, "\r\n")) != NULL &&
+	       (fold[2] == ' ' || fold[2] == '\t')) {
+		char *next = fold + 2 + strspn(fold + 2, " \t");
+		while (fold > value && (fold[-1] == ' ' || fold[-1] == '\t')) {
+			fold--;
+		}
+		if (fold > value) {
+			*fold++ = ' ';
+		}
+		memmove(fold, next, strlen(next) + 1);
+	}
+}
+
 // Copies the value of the `nth` (from 0) `header_name` header in `packet`
 // into `out`, skipping empty ones. A value that does not fit is not copied.
 // The compact form of the name also matches. The daemon's copy of the packet
@@ -265,6 +283,7 @@ sip_extract_header_value(char const *packet, size_t packet_len,
 		}
 		if (p != NULL) {
 			p += strspn(p, " \t");
+			sip_unfold_header_value(p);
 			// A stray CR or LF ends the value
 			size_t value_len = strcspn(p, "\r\n");
 			while (value_len > 0 && (p[value_len - 1] == ' ' ||
@@ -281,6 +300,7 @@ sip_extract_header_value(char const *packet, size_t packet_len,
 				}
 				break;
 			}
+			line_end = strstr(line, "\r\n");
 		}
 
 		if (line_end == NULL) {

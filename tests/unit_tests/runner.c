@@ -86,6 +86,7 @@ int main(void)
 			test_sip_send_reply_to_tag_is_stable_per_request),
 		cmocka_unit_test(test_sip_send_reply_to_tag_detection),
 		cmocka_unit_test(test_sip_send_reply_header_edge_cases),
+		cmocka_unit_test(test_sip_send_reply_unfolds_headers),
 		cmocka_unit_test(test_sip_send_reply_unanswered_packets),
 		cmocka_unit_test(test_sip_send_reply_ignores_bytes_after_nul),
 		cmocka_unit_test_setup_teardown(test_json_logger,
