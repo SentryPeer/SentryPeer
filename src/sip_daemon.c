@@ -208,9 +208,9 @@ static char const *sip_compact_form(char const *header_name)
 
 // Returns the text after `name` and its colon if `line` starts with them,
 // else NULL
-static char *sip_after_header_name(char *line, char const *name)
+static char *sip_after_header_name(char *line, char const *name,
+				   size_t name_len)
 {
-	size_t name_len = strlen(name);
 	if (strncasecmp(line, name, name_len) != 0) {
 		return NULL;
 	}
@@ -248,14 +248,15 @@ static char *sip_unfold_header_value(char *value, char *end)
 	return end;
 }
 
-// Copies the value of the `nth` (from 0) `header_name` header in `packet`
-// into `out`, skipping empty ones. A value that does not fit is not copied.
-// The compact form of the name also matches. The daemon's copy of the packet
-// can be shorter than `packet_len`, so stop at its first NUL.
+// Copies the value of the `nth` (from 0) `header_name` header, whose name is
+// `header_name_len` bytes, in `packet` into `out`, skipping empty ones. A
+// value that does not fit is not copied. The compact form of the name also
+// matches. The daemon's copy of the packet can be shorter than `packet_len`,
+// so stop at its first NUL.
 static enum sip_header_result
 sip_extract_header_value(char const *packet, size_t packet_len,
-			 char const *header_name, size_t nth, char *out,
-			 size_t out_len)
+			 char const *header_name, size_t header_name_len,
+			 size_t nth, char *out, size_t out_len)
 {
 	assert(packet);
 	assert(header_name);
@@ -283,9 +284,11 @@ sip_extract_header_value(char const *packet, size_t packet_len,
 	while (*line != '\0' && strncmp(line, "\r\n", 2) != 0) {
 		char *line_end = strstr(line, "\r\n");
 
-		char *p = sip_after_header_name(line, header_name);
+		char *p = sip_after_header_name(line, header_name,
+						header_name_len);
 		if (p == NULL && compact != NULL) {
-			p = sip_after_header_name(line, compact);
+			// Compact forms are one character (RFC 3261 §7.3.3)
+			p = sip_after_header_name(line, compact, 1);
 		}
 		if (p != NULL) {
 			p += strspn(p, " \t");
@@ -423,8 +426,8 @@ int sip_send_reply(sentrypeer_config const *config,
 	// Via chain over its limit means no reply.
 	for (size_t n = 0;; n++) {
 		enum sip_header_result result = sip_extract_header_value(
-			sip_event->packet, sip_event->packet_len, "Via", n, via,
-			sizeof(via));
+			sip_event->packet, sip_event->packet_len, "Via",
+			sizeof("Via") - 1, n, via, sizeof(via));
 		if (result == SIP_HEADER_ABSENT) {
 			break;
 		}
@@ -439,16 +442,17 @@ int sip_send_reply(sentrypeer_config const *config,
 		via_len += (size_t)written;
 	}
 	if (sip_extract_header_value(sip_event->packet, sip_event->packet_len,
-				     "From", 0, from,
+				     "From", sizeof("From") - 1, 0, from,
 				     sizeof(from)) == SIP_HEADER_TOO_LONG ||
 	    sip_extract_header_value(sip_event->packet, sip_event->packet_len,
-				     "To", 0, to,
+				     "To", sizeof("To") - 1, 0, to,
 				     sizeof(to)) == SIP_HEADER_TOO_LONG ||
 	    sip_extract_header_value(sip_event->packet, sip_event->packet_len,
-				     "Call-ID", 0, call_id,
+				     "Call-ID", sizeof("Call-ID") - 1, 0,
+				     call_id,
 				     sizeof(call_id)) == SIP_HEADER_TOO_LONG ||
 	    sip_extract_header_value(sip_event->packet, sip_event->packet_len,
-				     "CSeq", 0, cseq,
+				     "CSeq", sizeof("CSeq") - 1, 0, cseq,
 				     sizeof(cseq)) == SIP_HEADER_TOO_LONG) {
 		return EXIT_SUCCESS;
 	}

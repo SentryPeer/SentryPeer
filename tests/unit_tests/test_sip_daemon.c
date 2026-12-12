@@ -11,6 +11,7 @@
                              |___/
 */
 
+#define _GNU_SOURCE // for strnlen
 #include <stdarg.h>
 #include <stddef.h>
 #include <setjmp.h>
@@ -54,8 +55,9 @@ static void send_packet(sentrypeer_config const *config, int server_sock,
 // Sends `unanswered` (if not NULL) and then `request` through
 // sip_send_reply() on one loopback socket pair and reads the first reply.
 // A reply to `unanswered` would arrive first.
-static void roundtrip_after(char const *unanswered, char const *request,
-			    size_t request_len, char *reply, size_t reply_len)
+static size_t roundtrip_after(char const *unanswered, size_t unanswered_len,
+			      char const *request, size_t request_len,
+			      char *reply, size_t reply_len)
 {
 	sentrypeer_config *config = sentrypeer_config_new();
 	assert_non_null(config);
@@ -83,29 +85,40 @@ static void roundtrip_after(char const *unanswered, char const *request,
 
 	if (unanswered != NULL) {
 		send_packet(config, server_sock, &client_addr, unanswered,
-			    strlen(unanswered));
+			    unanswered_len);
 	}
 	send_packet(config, server_sock, &client_addr, request, request_len);
 
 	memset(reply, 0, reply_len);
-	assert_true(recv(client_sock, reply, reply_len - 1, 0) > 0);
+	ssize_t received = recv(client_sock, reply, reply_len - 1, 0);
+	assert_true(received > 0);
 
 	close(client_sock);
 	close(server_sock);
 	sentrypeer_config_destroy(&config);
+	return (size_t)received;
 }
 
-static void send_reply_roundtrip(char const *request, size_t request_len,
-				 char *reply, size_t reply_len)
+static size_t send_reply_roundtrip(char const *request, size_t request_len,
+				   char *reply, size_t reply_len)
 {
-	roundtrip_after(NULL, request, request_len, reply, reply_len);
+	return roundtrip_after(NULL, 0, request, request_len, reply, reply_len);
 }
 
-static void assert_reply_contains(char const *request, char const *expected)
+// Length of the string in `buf`, asserting it ends within `size` bytes
+static size_t terminated_len(char const *buf, size_t size)
+{
+	size_t len = strnlen(buf, size);
+	assert_true(len < size);
+	return len;
+}
+
+static void assert_reply_contains(char const *request, size_t request_len,
+				  char const *expected)
 {
 	char reply[2048];
 
-	send_reply_roundtrip(request, strlen(request), reply, sizeof(reply));
+	send_reply_roundtrip(request, request_len, reply, sizeof(reply));
 	assert_non_null(strstr(reply, expected));
 }
 
@@ -123,7 +136,8 @@ void test_sip_send_reply_correlates_request_headers(void **state)
 		"Content-Length: 0\r\n\r\n";
 	char reply[2048];
 
-	send_reply_roundtrip(request, strlen(request), reply, sizeof(reply));
+	size_t len = send_reply_roundtrip(request, sizeof(request) - 1, reply,
+					  sizeof(reply));
 
 	assert_non_null(strstr(reply, "SIP/2.0 200 OK"));
 	assert_non_null(strstr(
@@ -135,28 +149,36 @@ void test_sip_send_reply_correlates_request_headers(void **state)
 	assert_non_null(strstr(reply, "CSeq: 42 OPTIONS"));
 	assert_non_null(strstr(reply, "To: <sip:1000@127.0.0.1>;tag="));
 	assert_non_null(strstr(reply, "Server: FPBX-17.0.32(22.6.0)"));
-	// A blank line ends the headers (RFC 3261 §7)
-	size_t len = strlen(reply);
+	// The reply has no NUL, and a blank line ends its headers (RFC 3261 §7)
+	assert_null(memchr(reply, '\0', len));
 	assert_true(len >= 4);
 	assert_string_equal(reply + len - 4, "\r\n\r\n");
 }
 
-// Appends "<name>: " and `len` bytes of `fill` to `out`, without a line ending
-static void append_header(char *out, char const *name, char fill, size_t len)
+// Appends "<name>: ", with `name` of `name_len` bytes, and `len` bytes of
+// `fill` to the string in `out`, a buffer of `out_size` bytes, without a line
+// ending
+static void append_header(char *out, size_t out_size, char const *name,
+			  size_t name_len, char fill, size_t len)
 {
-	size_t used = strlen(out);
-	used += (size_t)sprintf(out + used, "%s: ", name);
+	size_t used = terminated_len(out, out_size);
+	// Room for "<name>: ", the fill and the final NUL
+	assert_true(name_len + 2 + len < out_size - used);
+	int written = sprintf(out + used, "%.*s: ", (int)name_len, name);
+	assert_int_equal(written, name_len + 2);
+	used += (size_t)written;
 	memset(out + used, fill, len);
 	out[used + len] = '\0';
 }
 
 // Asserts that `request` gets no reply: the first to arrive is the probe's
-static void assert_no_reply(char const *request)
+static void assert_no_reply(char const *request, size_t request_len)
 {
 	char const probe[] = "OPTIONS sip:x SIP/2.0\r\nCall-ID: probe\r\n\r\n";
 	char reply[2048];
 
-	roundtrip_after(request, probe, strlen(probe), reply, sizeof(reply));
+	roundtrip_after(request, request_len, probe, sizeof(probe) - 1, reply,
+			sizeof(reply));
 	assert_non_null(strstr(reply, "Call-ID: probe\r\n"));
 }
 
@@ -167,13 +189,14 @@ void test_sip_send_reply_value_limits(void **state)
 	// A value at the limit is echoed, one byte over means no reply
 	struct {
 		char const *name;
+		size_t name_len;
 		size_t limit;
 		char const *end;
 	} fields[] = {
-		{ "From", 255, "\r\n" },
-		{ "To", 255, ";tag=" },
-		{ "Call-ID", 255, "\r\n" },
-		{ "CSeq", 63, "\r\n" },
+		{ "From", sizeof("From") - 1, 255, "\r\n" },
+		{ "To", sizeof("To") - 1, 255, ";tag=" },
+		{ "Call-ID", sizeof("Call-ID") - 1, 255, "\r\n" },
+		{ "CSeq", sizeof("CSeq") - 1, 63, "\r\n" },
 	};
 	// The limits count bytes, so 0xff (invalid UTF-8) is no different
 	char const fills[] = { 'a', '\xff' };
@@ -186,45 +209,63 @@ void test_sip_send_reply_value_limits(void **state)
 		for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]);
 		     i++) {
 			strcpy(request, "OPTIONS sip:x SIP/2.0\r\n");
-			append_header(request, fields[i].name, fill,
+			append_header(request, sizeof(request), fields[i].name,
+				      fields[i].name_len, fill,
 				      fields[i].limit);
 			strcat(request, "\r\n\r\n");
 			strcpy(expected, "\r\n");
-			append_header(expected, fields[i].name, fill,
+			append_header(expected, sizeof(expected),
+				      fields[i].name, fields[i].name_len, fill,
 				      fields[i].limit);
 			strcat(expected, fields[i].end);
-			assert_reply_contains(request, expected);
+			assert_reply_contains(request,
+					      terminated_len(request,
+							     sizeof(request)),
+					      expected);
 
 			strcpy(request, "OPTIONS sip:x SIP/2.0\r\n");
-			append_header(request, fields[i].name, fill,
+			append_header(request, sizeof(request), fields[i].name,
+				      fields[i].name_len, fill,
 				      fields[i].limit + 1);
 			strcat(request, "\r\n\r\n");
-			assert_no_reply(request);
+			assert_no_reply(request,
+					terminated_len(request,
+						       sizeof(request)));
 		}
 
 		// Via lines of 255 + 256 bytes fill the limit exactly
 		strcpy(request, "OPTIONS sip:x SIP/2.0\r\n");
-		append_header(request, "Via", fill, 248);
+		append_header(request, sizeof(request), "Via",
+			      sizeof("Via") - 1, fill, 248);
 		strcat(request, "\r\n");
 		strcpy(expected, request + strlen("OPTIONS sip:x SIP/2.0"));
-		append_header(request, "Via", fill, 249);
+		append_header(request, sizeof(request), "Via",
+			      sizeof("Via") - 1, fill, 249);
 		strcat(request, "\r\n\r\n");
-		append_header(expected, "Via", fill, 249);
+		append_header(expected, sizeof(expected), "Via",
+			      sizeof("Via") - 1, fill, 249);
 		strcat(expected, "\r\nCall-ID: ");
-		assert_reply_contains(request, expected);
+		assert_reply_contains(request,
+				      terminated_len(request, sizeof(request)),
+				      expected);
 
 		// One byte more, or one over-long Via, means no reply
 		strcpy(request, "OPTIONS sip:x SIP/2.0\r\n");
-		append_header(request, "Via", fill, 248);
+		append_header(request, sizeof(request), "Via",
+			      sizeof("Via") - 1, fill, 248);
 		strcat(request, "\r\n");
-		append_header(request, "Via", fill, 250);
+		append_header(request, sizeof(request), "Via",
+			      sizeof("Via") - 1, fill, 250);
 		strcat(request, "\r\n\r\n");
-		assert_no_reply(request);
+		assert_no_reply(request,
+				terminated_len(request, sizeof(request)));
 
 		strcpy(request, "OPTIONS sip:x SIP/2.0\r\nVia: b\r\n");
-		append_header(request, "Via", fill, 256);
+		append_header(request, sizeof(request), "Via",
+			      sizeof("Via") - 1, fill, 256);
 		strcat(request, "\r\n\r\n");
-		assert_no_reply(request);
+		assert_no_reply(request,
+				terminated_len(request, sizeof(request)));
 	}
 }
 
@@ -236,21 +277,31 @@ void test_sip_send_reply_largest_reply_fits(void **state)
 	char request[2048] = "OPTIONS sip:x SIP/2.0\r\n";
 	char reply[2048];
 
-	append_header(request, "Via", 'a', 248);
+	append_header(request, sizeof(request), "Via", sizeof("Via") - 1, 'a',
+		      248);
 	strcat(request, "\r\n");
-	append_header(request, "Via", 'a', 249);
+	append_header(request, sizeof(request), "Via", sizeof("Via") - 1, 'a',
+		      249);
 	strcat(request, "\r\n");
-	append_header(request, "From", 'a', 255);
+	append_header(request, sizeof(request), "From", sizeof("From") - 1, 'a',
+		      255);
 	strcat(request, "\r\n");
-	append_header(request, "To", 'a', 255);
+	append_header(request, sizeof(request), "To", sizeof("To") - 1, 'a',
+		      255);
 	strcat(request, "\r\n");
-	append_header(request, "Call-ID", 'a', 255);
+	append_header(request, sizeof(request), "Call-ID",
+		      sizeof("Call-ID") - 1, 'a', 255);
 	strcat(request, "\r\n");
-	append_header(request, "CSeq", 'a', 63);
+	append_header(request, sizeof(request), "CSeq", sizeof("CSeq") - 1, 'a',
+		      63);
 	strcat(request, "\r\n\r\n");
 
-	send_reply_roundtrip(request, strlen(request), reply, sizeof(reply));
-	assert_int_equal(strlen(reply), 1940);
+	size_t len =
+		send_reply_roundtrip(request,
+				     terminated_len(request, sizeof(request)),
+				     reply, sizeof(reply));
+	assert_int_equal(len, 1940);
+	assert_null(memchr(reply, '\0', len));
 	assert_string_equal(reply + 1940 - 4, "\r\n\r\n");
 }
 
@@ -266,9 +317,9 @@ void test_sip_send_reply_to_tag_is_stable_per_request(void **state)
 	char again[2048] = { 0 };
 	char different[2048] = { 0 };
 
-	send_reply_roundtrip(invite, strlen(invite), first, sizeof(first));
-	send_reply_roundtrip(invite, strlen(invite), again, sizeof(again));
-	send_reply_roundtrip(other, strlen(other), different,
+	send_reply_roundtrip(invite, sizeof(invite) - 1, first, sizeof(first));
+	send_reply_roundtrip(invite, sizeof(invite) - 1, again, sizeof(again));
+	send_reply_roundtrip(other, sizeof(other) - 1, different,
 			     sizeof(different));
 
 	// A retransmission gets the same tag, another request a new one
@@ -304,14 +355,20 @@ void test_sip_send_reply_to_tag_detection(void **state)
 		char request[128];
 		char expected[64];
 
-		snprintf(request, sizeof(request),
-			 "OPTIONS sip:x SIP/2.0\r\nTo: %s\r\n\r\n",
-			 cases[i].to);
+		int request_len =
+			snprintf(request, sizeof(request),
+				 "OPTIONS sip:x SIP/2.0\r\nTo: %s\r\n\r\n",
+				 cases[i].to);
+		assert_true(request_len > 0 &&
+			    (size_t)request_len < sizeof(request));
 		snprintf(expected, sizeof(expected), "To: %s%s", cases[i].to,
 			 cases[i].end);
-		assert_reply_contains(request, expected);
+		assert_reply_contains(request, (size_t)request_len, expected);
 	}
 }
+
+// A literal request and its length. The "" rejects anything but a literal.
+#define LITERAL_REQUEST(s) "" s "", sizeof("" s "") - 1
 
 void test_sip_send_reply_header_edge_cases(void **state)
 {
@@ -320,44 +377,55 @@ void test_sip_send_reply_header_edge_cases(void **state)
 	char reply[2048];
 
 	// Leading CRLF
-	assert_reply_contains("\r\nOPTIONS sip:x SIP/2.0\r\nCall-ID: a\r\n\r\n",
-			      "Call-ID: a\r\n");
+	assert_reply_contains(
+		LITERAL_REQUEST(
+			"\r\nOPTIONS sip:x SIP/2.0\r\nCall-ID: a\r\n\r\n"),
+		"Call-ID: a\r\n");
 	// Whitespace around the colon
 	assert_reply_contains(
-		"OPTIONS sip:x SIP/2.0\r\nVia : SIP/2.0/UDP 1.2.3.4:9\r\n\r\n",
+		LITERAL_REQUEST(
+			"OPTIONS sip:x SIP/2.0\r\nVia : SIP/2.0/UDP 1.2.3.4:9\r\n\r\n"),
 		"Via: SIP/2.0/UDP 1.2.3.4:9\r\n");
-	assert_reply_contains("OPTIONS sip:x SIP/2.0\r\nCall-ID:\tfoo\r\n\r\n",
-			      "Call-ID: foo\r\n");
+	assert_reply_contains(
+		LITERAL_REQUEST(
+			"OPTIONS sip:x SIP/2.0\r\nCall-ID:\tfoo\r\n\r\n"),
+		"Call-ID: foo\r\n");
 	// No colon in the request line
-	assert_reply_contains("OPTIONS * SIP/2.0\r\nCall-ID: star\r\n\r\n",
-			      "Call-ID: star\r\n");
+	assert_reply_contains(
+		LITERAL_REQUEST("OPTIONS * SIP/2.0\r\nCall-ID: star\r\n\r\n"),
+		"Call-ID: star\r\n");
 
 	// Every Via is echoed, in order
 	assert_reply_contains(
-		"OPTIONS sip:x SIP/2.0\r\nVia: a\r\nVia: b\r\n\r\n",
+		LITERAL_REQUEST(
+			"OPTIONS sip:x SIP/2.0\r\nVia: a\r\nVia: b\r\n\r\n"),
 		"\r\nVia: a\r\nVia: b\r\nCall-ID: ");
 
 	// Compact header names (RFC 3261 §7.3.3)
 	assert_reply_contains(
-		"OPTIONS sip:x SIP/2.0\r\nv: a\r\nVia: b\r\nf: c\r\n"
-		"t: d;tag=e\r\ni: g\r\n\r\n",
+		LITERAL_REQUEST(
+			"OPTIONS sip:x SIP/2.0\r\nv: a\r\nVia: b\r\nf: c\r\n"
+			"t: d;tag=e\r\ni: g\r\n\r\n"),
 		"\r\nVia: a\r\nVia: b\r\nCall-ID: g\r\nFrom: c\r\n"
 		"To: d;tag=e\r\n");
 
 	// A header in the body is not echoed
 	char const in_body[] = "OPTIONS sip:x SIP/2.0\r\nVia: v\r\n\r\n"
 			       "Call-ID: body\r\n";
-	send_reply_roundtrip(in_body, strlen(in_body), reply, sizeof(reply));
+	send_reply_roundtrip(in_body, sizeof(in_body) - 1, reply,
+			     sizeof(reply));
 	assert_null(strstr(reply, "Call-ID: body"));
 
 	// An empty value falls back to the default
-	assert_reply_contains("OPTIONS sip:x SIP/2.0\r\nCall-ID:\r\n\r\n",
-			      "Call-ID: 1179563087@127.0.0.1\r\n");
+	assert_reply_contains(
+		LITERAL_REQUEST("OPTIONS sip:x SIP/2.0\r\nCall-ID:\r\n\r\n"),
+		"Call-ID: 1179563087@127.0.0.1\r\n");
 
 	// A stray LF ends the value
 	char const stray_lf[] = "OPTIONS sip:x SIP/2.0\r\n"
 				"Call-ID: x\nContent-Length: 999\r\n\r\n";
-	send_reply_roundtrip(stray_lf, strlen(stray_lf), reply, sizeof(reply));
+	send_reply_roundtrip(stray_lf, sizeof(stray_lf) - 1, reply,
+			     sizeof(reply));
 	assert_non_null(strstr(reply, "Call-ID: x\r\n"));
 	assert_null(strstr(reply, "Content-Length: 999"));
 }
@@ -375,7 +443,8 @@ void test_sip_send_reply_unfolds_headers(void **state)
 		"CSeq: 7\r\n \r\n\tOPTIONS\r\n\r\n";
 	char reply[2048];
 
-	send_reply_roundtrip(request, strlen(request), reply, sizeof(reply));
+	send_reply_roundtrip(request, sizeof(request) - 1, reply,
+			     sizeof(reply));
 
 	assert_non_null(strstr(
 		reply, "From: <sip:probe@example.com> ;tag=from-tag\r\n"));
@@ -405,36 +474,47 @@ void test_sip_send_reply_unfolds_headers(void **state)
 	char expected[512];
 
 	memset(name, 'a', sizeof(name));
-	snprintf(folded, sizeof(folded),
-		 "OPTIONS sip:x SIP/2.0\r\nFrom: \"%.227s\"\r\n%s\r\n\r\n",
-		 name, addr);
+	int folded_len = snprintf(
+		folded, sizeof(folded),
+		"OPTIONS sip:x SIP/2.0\r\nFrom: \"%.227s\"\r\n%s\r\n\r\n", name,
+		addr);
+	assert_true(folded_len > 0 && (size_t)folded_len < sizeof(folded));
 	int len = snprintf(expected, sizeof(expected),
 			   "\r\nFrom: \"%.227s\"%s\r\n", name, addr);
 	assert_true(len > 0 && (size_t)len < sizeof(expected));
 	assert_int_equal(len, sizeof("\r\nFrom: \r\n") - 1 + 255);
-	assert_reply_contains(folded, expected);
+	assert_reply_contains(folded, (size_t)folded_len, expected);
 
 	// One byte over means no reply
-	snprintf(folded, sizeof(folded),
-		 "OPTIONS sip:x SIP/2.0\r\nFrom: \"%.228s\"\r\n%s\r\n\r\n",
-		 name, addr);
-	assert_no_reply(folded);
+	folded_len = snprintf(
+		folded, sizeof(folded),
+		"OPTIONS sip:x SIP/2.0\r\nFrom: \"%.228s\"\r\n%s\r\n\r\n", name,
+		addr);
+	assert_true(folded_len > 0 && (size_t)folded_len < sizeof(folded));
+	assert_no_reply(folded, (size_t)folded_len);
 }
 
 void test_sip_send_reply_unanswered_packets(void **state)
 {
 	(void)state; /* unused */
 
-	char const *unanswered[] = { "",
-				     "ACK sip:x SIP/2.0\r\nCall-ID: a\r\n\r\n",
-				     "SIP/2.0 200 OK\r\nCall-ID: a\r\n\r\n",
-				     "sip/2.0 200 OK\r\nCall-ID: a\r\n\r\n" };
+	struct {
+		char const *packet;
+		size_t len;
+	} const unanswered[] = {
+		{ LITERAL_REQUEST("") },
+		{ LITERAL_REQUEST("ACK sip:x SIP/2.0\r\nCall-ID: a\r\n\r\n") },
+		{ LITERAL_REQUEST("SIP/2.0 200 OK\r\nCall-ID: a\r\n\r\n") },
+		{ LITERAL_REQUEST("sip/2.0 200 OK\r\nCall-ID: a\r\n\r\n") },
+	};
 
 	for (size_t i = 0; i < sizeof(unanswered) / sizeof(unanswered[0]);
 	     i++) {
-		assert_no_reply(unanswered[i]);
+		assert_no_reply(unanswered[i].packet, unanswered[i].len);
 	}
 }
+
+#undef LITERAL_REQUEST
 
 void test_sip_send_reply_ignores_bytes_after_nul(void **state)
 {
@@ -444,7 +524,9 @@ void test_sip_send_reply_ignores_bytes_after_nul(void **state)
 	// ASan or valgrind to catch an over-read.
 	char request[1100] =
 		"OPTIONS sip:x SIP/2.0\r\nCall-ID: has-nul\r\n\r\nA";
-	size_t nul = strlen(request);
+	// Where the initial text's NUL is, found before the rest is filled
+	size_t nul = strnlen(request, sizeof(request));
+	assert_true(nul + 1 < sizeof(request));
 	char reply[2048];
 
 	memset(request + nul + 1, 'B', sizeof(request) - nul - 1);
