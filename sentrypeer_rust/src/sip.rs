@@ -85,7 +85,8 @@ fn compact_form(header_name: &str) -> Option<&'static str> {
 }
 
 /// Non-empty values of every `header_name` header, in order. Folded lines are
-/// joined with one space. The compact form of the name also matches.
+/// joined with one space. The compact form of the name also matches. The
+/// headers end at the first blank line, so the body is never searched.
 fn header_values(request: &[u8], header_name: &str) -> Vec<Vec<u8>> {
     let compact = compact_form(header_name);
     // Leading CRLFs are allowed (RFC 3261 §7.5)

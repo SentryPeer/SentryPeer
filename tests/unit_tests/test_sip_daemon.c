@@ -392,7 +392,7 @@ void test_sip_send_reply_unfolds_headers(void **state)
 		"To: <sip:b@example.com>\r\n ;x=1\ry\r\n ;tag=bad\r\n"
 		"Call-ID: c\r\n\r\n";
 
-	send_reply_roundtrip(stray, strlen(stray), reply, sizeof(reply));
+	send_reply_roundtrip(stray, sizeof(stray) - 1, reply, sizeof(reply));
 
 	assert_non_null(strstr(reply, "From: <sip:a@example.com>\r\n"));
 	assert_non_null(strstr(reply, "To: <sip:b@example.com> ;x=1;tag="));
@@ -408,9 +408,10 @@ void test_sip_send_reply_unfolds_headers(void **state)
 	snprintf(folded, sizeof(folded),
 		 "OPTIONS sip:x SIP/2.0\r\nFrom: \"%.227s\"\r\n%s\r\n\r\n",
 		 name, addr);
-	snprintf(expected, sizeof(expected), "\r\nFrom: \"%.227s\"%s\r\n", name,
-		 addr);
-	assert_int_equal(strlen(expected), strlen("\r\nFrom: \r\n") + 255);
+	int len = snprintf(expected, sizeof(expected),
+			   "\r\nFrom: \"%.227s\"%s\r\n", name, addr);
+	assert_true(len > 0 && (size_t)len < sizeof(expected));
+	assert_int_equal(len, sizeof("\r\nFrom: \r\n") - 1 + 255);
 	assert_reply_contains(folded, expected);
 
 	// One byte over means no reply
