@@ -30,15 +30,15 @@ pub async fn handle_tcp_connection(
     let verbose_mode = (unsafe { *sentrypeer_config.p }).verbose_mode;
     let sip_responsive_mode = (unsafe { *sentrypeer_config.p }).sip_responsive_mode;
 
-    if log_sip_packet(
+    let logged = log_sip_packet(
         sentrypeer_config,
         buf.to_vec(),
         bytes_read,
         peer_addr,
         addr,
         "TCP",
-    ) != libc::EXIT_SUCCESS
-    {
+    ) == libc::EXIT_SUCCESS;
+    if !logged {
         eprintln!("Failed to log SIP packet");
     }
 
@@ -49,8 +49,9 @@ pub async fn handle_tcp_connection(
         );
     }
 
-    if sip_responsive_mode {
-        gen_sip_reply(writer).await;
+    // Like the C path, only a packet that was parsed and logged gets a reply
+    if sip_responsive_mode && logged {
+        gen_sip_reply(writer, &buf[..bytes_read]).await;
     }
     Ok(())
 }
@@ -196,7 +197,7 @@ Content-Length: 0\r\n\r\n";
         unsafe {
             (*sentrypeer_c_config).debug_mode = true;
             (*sentrypeer_c_config).verbose_mode = true;
-            (*sentrypeer_c_config).sip_responsive_mode = false;
+            (*sentrypeer_c_config).sip_responsive_mode = true;
         }
         let sentrypeer_config = SentryPeerConfig {
             p: sentrypeer_c_config,
@@ -220,6 +221,13 @@ Content-Length: 0\r\n\r\n";
             if let Err(err) = stream.write_all(b"NOT A VALID SIP PACKET\r\n").await {
                 panic!("Client failed to write data: {err}");
             }
+
+            // The connection closes without a reply
+            let mut reply = Vec::new();
+            if let Err(err) = stream.read_to_end(&mut reply).await {
+                panic!("Client failed to read: {err}");
+            }
+            assert!(reply.is_empty());
         });
 
         let (server_stream, peer_addr) = match listener.accept().await {

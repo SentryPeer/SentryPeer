@@ -33,15 +33,15 @@ pub async fn handle_tls_connection(
     let verbose_mode = (unsafe { *sentrypeer_config.p }).verbose_mode;
     let sip_responsive_mode = (unsafe { *sentrypeer_config.p }).sip_responsive_mode;
 
-    if log_sip_packet(
+    let logged = log_sip_packet(
         sentrypeer_config,
         buf.to_vec(),
         bytes_read,
         peer_addr,
         addr,
         "TLS",
-    ) != libc::EXIT_SUCCESS
-    {
+    ) == libc::EXIT_SUCCESS;
+    if !logged {
         eprintln!("Failed to log SIP packet");
     }
 
@@ -52,8 +52,9 @@ pub async fn handle_tls_connection(
         );
     }
 
-    if sip_responsive_mode {
-        gen_sip_reply(writer).await;
+    // Like the C path, only a packet that was parsed and logged gets a reply
+    if sip_responsive_mode && logged {
+        gen_sip_reply(writer, &buf[..bytes_read]).await;
     }
 
     Ok(())

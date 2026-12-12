@@ -33,6 +33,8 @@
 #include <syslog.h>
 #include <assert.h>
 #include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
 
 #include "conf.h"
 #include "utils.h"
@@ -186,29 +188,311 @@ int sip_log_event(sentrypeer_config *config, const sip_message_event *sip_event)
 	return EXIT_SUCCESS;
 }
 
+// Compact form of a header name (RFC 3261 §7.3.3), or NULL if it has none
+static char const *sip_compact_form(char const *header_name)
+{
+	if (strcmp(header_name, "Via") == 0) {
+		return "v";
+	}
+	if (strcmp(header_name, "From") == 0) {
+		return "f";
+	}
+	if (strcmp(header_name, "To") == 0) {
+		return "t";
+	}
+	if (strcmp(header_name, "Call-ID") == 0) {
+		return "i";
+	}
+	return NULL;
+}
+
+// Returns the text after `name` and its colon if `line` starts with them,
+// else NULL
+static char *sip_after_header_name(char *line, char const *name,
+				   size_t name_len)
+{
+	if (strncasecmp(line, name, name_len) != 0) {
+		return NULL;
+	}
+	char *p = line + name_len;
+	p += strspn(p, " \t");
+	return *p == ':' ? p + 1 : NULL;
+}
+
+enum sip_header_result {
+	SIP_HEADER_ABSENT,
+	SIP_HEADER_FOUND,
+	SIP_HEADER_TOO_LONG,
+};
+
+// Joins folded lines of `value` with one space (RFC 3261 §7.3.1).
+// Returns the new location of the packet copy's terminating NUL.
+static char *sip_unfold_header_value(char *value, char *end)
+{
+	char *fold = value;
+
+	assert(value <= end && *end == '\0');
+
+	while ((fold = strstr(fold, "\r\n")) != NULL &&
+	       (fold[2] == ' ' || fold[2] == '\t')) {
+		char *next = fold + 2 + strspn(fold + 2, " \t");
+		while (fold > value && (fold[-1] == ' ' || fold[-1] == '\t')) {
+			fold--;
+		}
+		if (fold > value) {
+			*fold++ = ' ';
+		}
+		memmove(fold, next, (size_t)(end - next) + 1);
+		end -= next - fold;
+	}
+	return end;
+}
+
+// Copies the value of the `nth` (from 0) `header_name` header, whose name is
+// `header_name_len` bytes, in `packet` into `out`, skipping empty ones. A
+// value that does not fit is not copied. The compact form of the name also
+// matches. The daemon's copy of the packet can be shorter than `packet_len`,
+// so stop at its first NUL.
+static enum sip_header_result
+sip_extract_header_value(char const *packet, size_t packet_len,
+			 char const *header_name, size_t header_name_len,
+			 size_t nth, char *out, size_t out_len)
+{
+	assert(packet);
+	assert(header_name);
+	assert(out);
+	assert(out_len > 0);
+
+	size_t copy_len = strnlen(packet, packet_len);
+	char *buf = calloc(copy_len + 1, 1);
+	if (buf == NULL) {
+		return SIP_HEADER_ABSENT;
+	}
+	memcpy(buf, packet, copy_len);
+	char *buf_end = buf + copy_len;
+
+	enum sip_header_result result = SIP_HEADER_ABSENT;
+	char const *compact = sip_compact_form(header_name);
+	char *line = buf;
+
+	// Ignore leading CRLFs (RFC 3261 §7.5)
+	while (strncmp(line, "\r\n", 2) == 0) {
+		line += 2;
+	}
+
+	// The headers end at the first empty line
+	while (*line != '\0' && strncmp(line, "\r\n", 2) != 0) {
+		char *line_end = strstr(line, "\r\n");
+
+		char *p = sip_after_header_name(line, header_name,
+						header_name_len);
+		if (p == NULL && compact != NULL) {
+			// Compact forms are one character (RFC 3261 §7.3.3)
+			p = sip_after_header_name(line, compact, 1);
+		}
+		if (p != NULL) {
+			p += strspn(p, " \t");
+			buf_end = sip_unfold_header_value(p, buf_end);
+			// A stray CR or LF ends the value
+			size_t value_len = strcspn(p, "\r\n");
+			while (value_len > 0 && (p[value_len - 1] == ' ' ||
+						 p[value_len - 1] == '\t')) {
+				value_len--;
+			}
+			if (value_len > 0 && nth-- == 0) {
+				if (value_len < out_len) {
+					memcpy(out, p, value_len);
+					out[value_len] = '\0';
+					result = SIP_HEADER_FOUND;
+				} else {
+					result = SIP_HEADER_TOO_LONG;
+				}
+				break;
+			}
+			line_end = strstr(line, "\r\n");
+		}
+
+		if (line_end == NULL) {
+			break;
+		}
+		line = line_end + 2;
+	}
+
+	free(buf);
+	return result;
+}
+
+static pthread_once_t to_tag_salt_once = PTHREAD_ONCE_INIT;
+static char to_tag_salt[UTILS_UUID_STRING_LEN];
+
+static void sip_to_tag_salt_init(void)
+{
+	util_uuid_generate_string(to_tag_salt);
+}
+
+// Mixes `field` and a separator into an FNV-1a hash
+static uint64_t sip_hash_field(uint64_t hash, char const *field)
+{
+	do {
+		hash ^= (unsigned char)*field;
+		hash *= 1099511628211ULL;
+	} while (*field++ != '\0');
+	return hash;
+}
+
+// Writes a To tag that is the same for identical retransmissions of a
+// request within this process (RFC 3261 §8.2.6.2). The per-process salt
+// makes it differ between runs. It is not a cryptographic guarantee that
+// the tag cannot be predicted.
+static void sip_to_tag(char const *via, char const *call_id, char const *from,
+		       char const *cseq, char *out, size_t out_len)
+{
+	pthread_once(&to_tag_salt_once, sip_to_tag_salt_init);
+
+	uint64_t hash = 14695981039346656037ULL;
+	hash = sip_hash_field(hash, to_tag_salt);
+	hash = sip_hash_field(hash, via);
+	hash = sip_hash_field(hash, call_id);
+	hash = sip_hash_field(hash, from);
+	hash = sip_hash_field(hash, cseq);
+	snprintf(out, out_len, "%08x", (unsigned int)(hash >> 32));
+}
+
+// True if `to` has a tag header parameter: ";" SWS "tag" SWS "=" (RFC 3261
+// §25.1). One inside the URI's angle brackets or a quoted string is not.
+static bool sip_to_has_tag(char const *to)
+{
+	bool in_quotes = false;
+	bool in_uri = false;
+
+	for (char const *p = to; *p != '\0'; p++) {
+		if (in_quotes) {
+			if (*p == '\\' && p[1] != '\0') {
+				p++;
+			} else if (*p == '"') {
+				in_quotes = false;
+			}
+		} else if (in_uri) {
+			in_uri = *p != '>';
+		} else if (*p == '"') {
+			in_quotes = true;
+		} else if (*p == '<') {
+			in_uri = true;
+		} else if (*p == ';') {
+			char const *q = p + 1 + strspn(p + 1, " \t");
+			if (strncasecmp(q, "tag", 3) == 0) {
+				q += 3;
+				if (q[strspn(q, " \t")] == '=') {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
 int sip_send_reply(sentrypeer_config const *config,
 		   sip_message_event const *sip_event)
 {
-	// TODO Create reply headers with libosip2. Bad
-	// Actors don't seem to care we're always replying
-	// with 200 OK/non-compliant SIP :-)
-	char SIP_200_OK[] =
+	// The buffer sizes are the echo limits. The Rust path has the same ones.
+	char via[256];
+	char via_lines[512] = "Via: SIP/2.0/UDP 127.0.0.1:56940\r\n";
+	size_t via_len = 0;
+	char from[256] = "<sip:sipsak@127.0.0.1>;tag=464eb44f";
+	char to[256] = "<sip:asterisk@127.0.0.1>";
+	char call_id[256] = "1179563087@127.0.0.1";
+	char cseq[64] = "1 OPTIONS";
+	char to_tag[9] = { 0 };
+	char reply[2048];
+
+	// An empty packet is not answered
+	char const *request = sip_event->packet;
+	if (request[0] == '\0') {
+		return EXIT_SUCCESS;
+	}
+
+	// An ACK or a SIP response is never answered (RFC 3261 §17.2.1). The SIP
+	// version is case-insensitive (§7.1).
+	while (strncmp(request, "\r\n", 2) == 0) {
+		request += 2;
+	}
+	if (strncmp(request, "ACK ", 4) == 0 ||
+	    strncasecmp(request, "SIP/", 4) == 0) {
+		return EXIT_SUCCESS;
+	}
+
+	// Echo the Vias in order (RFC 3261 §8.2.6.2). A reply that cannot carry
+	// the request's own values cannot be matched to it, so a value or a
+	// Via chain over its limit means no reply.
+	for (size_t n = 0;; n++) {
+		enum sip_header_result result = sip_extract_header_value(
+			sip_event->packet, sip_event->packet_len, "Via",
+			sizeof("Via") - 1, n, via, sizeof(via));
+		if (result == SIP_HEADER_ABSENT) {
+			break;
+		}
+		size_t space = sizeof(via_lines) - via_len;
+		int written = result == SIP_HEADER_FOUND ?
+				      snprintf(via_lines + via_len, space,
+					       "Via: %s\r\n", via) :
+				      -1;
+		if (written < 0 || (size_t)written >= space) {
+			return EXIT_SUCCESS;
+		}
+		via_len += (size_t)written;
+	}
+	if (sip_extract_header_value(sip_event->packet, sip_event->packet_len,
+				     "From", sizeof("From") - 1, 0, from,
+				     sizeof(from)) == SIP_HEADER_TOO_LONG ||
+	    sip_extract_header_value(sip_event->packet, sip_event->packet_len,
+				     "To", sizeof("To") - 1, 0, to,
+				     sizeof(to)) == SIP_HEADER_TOO_LONG ||
+	    sip_extract_header_value(sip_event->packet, sip_event->packet_len,
+				     "Call-ID", sizeof("Call-ID") - 1, 0,
+				     call_id,
+				     sizeof(call_id)) == SIP_HEADER_TOO_LONG ||
+	    sip_extract_header_value(sip_event->packet, sip_event->packet_len,
+				     "CSeq", sizeof("CSeq") - 1, 0, cseq,
+				     sizeof(cseq)) == SIP_HEADER_TOO_LONG) {
+		return EXIT_SUCCESS;
+	}
+
+	// A final response needs a To-tag (RFC 3261 §8.2.6.2)
+	if (!sip_to_has_tag(to)) {
+		sip_to_tag(via_lines, call_id, from, cseq, to_tag,
+			   sizeof(to_tag));
+	}
+
+	int reply_len = snprintf(
+		reply, sizeof(reply),
 		"SIP/2.0 200 OK\r\n"
-		"Via: SIP/2.0/UDP 127.0.0.1:56940\r\n"
-		"Call-ID: 1179563087@127.0.0.1\r\n"
-		"From: <sip:sipsak@127.0.0.1>;tag=464eb44f\r\n"
-		"To: <sip:asterisk@127.0.0.1>;tag=z9hG4bK.1c882828\r\n"
-		"CSeq: 1 OPTIONS\r\n"
+		"%s"
+		"Call-ID: %s\r\n"
+		"From: %s\r\n"
+		"To: %s%s%s\r\n"
+		"CSeq: %s\r\n"
 		"Accept: application/sdp, application/dialog-info+xml, application/simple-message-summary, application/xpidf+xml, application/cpim-pidf+xml, application/pidf+xml, application/pidf+xml, application/dialog-info+xml, application/simple-message-summary, message/sipfrag;version=2.0\r\n"
 		"Allow: OPTIONS, SUBSCRIBE, NOTIFY, PUBLISH, INVITE, ACK, BYE, CANCEL, UPDATE, PRACK, REGISTER, REFER, MESSAGE\r\n"
 		"Supported: 100rel, timer, replaces, norefersub\r\n"
 		"Accept-Encoding: text/plain\r\n"
 		"Accept-Language: en\r\n"
-		"Server: FPBX-16.0.33(18.13.0)\r\n"
-		"Content-Length:  0\r\n";
+		"Server: FPBX-17.0.32(22.6.0)\r\n"
+		"Content-Length:  0\r\n\r\n",
+		via_lines, call_id, from, to, to_tag[0] != '\0' ? ";tag=" : "",
+		to_tag, cseq);
+
+	// At most 1940 bytes: 588 fixed, 511 of Via lines, three values of 255,
+	// a 13 byte tag and a CSeq of 63. The check guards later edits, as
+	// sendto() would otherwise read past the buffer.
+	if (reply_len < 0 || (size_t)reply_len >= sizeof(reply)) {
+		if (config->debug_mode || config->verbose_mode) {
+			fprintf(stderr, "SIP reply too large for buffer.\n");
+		}
+		return EXIT_FAILURE;
+	}
 
 	long bytes_sent =
-		sendto(sip_event->socket, SIP_200_OK, sizeof(SIP_200_OK), 0,
+		sendto(sip_event->socket, reply, (size_t)reply_len, 0,
 		       sip_event->client_ip_addr, sip_event->client_addr_len);
 	if (bytes_sent < 1) {
 		if (config->debug_mode || config->verbose_mode) {
