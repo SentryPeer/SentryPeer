@@ -29,7 +29,8 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <pthread.h>
-#include <sqlite3.h>
+#include <poll.h>
+#include <stdatomic.h>
 #include "../../src/sip_daemon.h"
 #include "../../src/sip_message_event.h"
 #include "../../src/conf.h"
@@ -934,12 +935,38 @@ void test_sip_daemon_replies_when_saving_fails(void **state)
 }
 
 #if HAVE_RUST != 0
-// Ends the transaction holding the lock on `db` a second later
-static void *release_lock_later(void *db)
+static atomic_bool webhook_answered;
+
+// Answers the webhook POST on `client` after longer than the 10 seconds
+// shutdown used to wait for an event being saved
+static void *answer_webhook_later(void *client)
 {
-	sleep(1);
-	sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+	sleep(11);
+	atomic_store(&webhook_answered, true);
+	char const ok[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+	send(*(int *)client, ok, sizeof(ok) - 1, 0);
 	return NULL;
+}
+
+// Connects to the Rust TCP listener once it is up
+static int connect_when_listening(void)
+{
+	struct sockaddr_in addr = { 0 };
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	addr.sin_port = htons(atoi(SIP_DAEMON_PORT));
+	for (int i = 0; i < 100; i++) {
+		int sock = socket(AF_INET, SOCK_STREAM, 0);
+		assert_true(sock >= 0);
+		if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) ==
+		    0) {
+			return sock;
+		}
+		close(sock);
+		usleep(50000);
+	}
+	fail_msg("The SIP server did not start listening");
+	return -1;
 }
 #endif
 
@@ -948,41 +975,58 @@ void test_sip_daemon_shutdown_waits_for_saving(void **state)
 	(void)state; /* unused */
 
 #if HAVE_RUST != 0
+	// A webhook that accepts the POST but holds off answering
+	int webhook = socket(AF_INET, SOCK_STREAM, 0);
+	assert_true(webhook >= 0);
+	struct sockaddr_in webhook_addr = { 0 };
+	webhook_addr.sin_family = AF_INET;
+	webhook_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	socklen_t addr_len = sizeof(webhook_addr);
+	assert_int_equal(
+		bind(webhook, (struct sockaddr *)&webhook_addr, addr_len), 0);
+	assert_int_equal(listen(webhook, 1), 0);
+	assert_int_equal(getsockname(webhook, (struct sockaddr *)&webhook_addr,
+				     &addr_len),
+			 0);
+
 	char const db_file[] = "test_shutdown.db";
 	remove(db_file);
-	sqlite3 *db = NULL;
-	assert_int_equal(sqlite3_open(db_file, &db), SQLITE_OK);
-	assert_int_equal(sqlite3_exec(db, "BEGIN EXCLUSIVE", NULL, NULL, NULL),
-			 SQLITE_OK);
-
 	sentrypeer_config *config = sentrypeer_config_new();
 	assert_non_null(config);
 	config->new_mode = true;
+	// The Rust daemon only POSTs with OAuth2. A token means none is fetched.
+	config->webhook_mode = true;
+	config->oauth2_mode = true;
+	config->oauth2_access_token = util_duplicate_string("test-token");
+	snprintf(config->webhook_url, DNS_MAX_LENGTH + 1,
+		 "http://127.0.0.1:%u/", ntohs(webhook_addr.sin_port));
 	util_copy_string(config->db_file, db_file, SENTRYPEER_PATH_MAX);
 	assert_int_equal(run_sip_server(config), EXIT_SUCCESS);
-	usleep(500000);
 
-	// An event that waits for the lock while the server stops
-	char reply[2048];
-	daemon_udp_roundtrip(DAEMON_PROBE, sizeof(DAEMON_PROBE) - 1, reply,
-			     sizeof(reply), NULL);
-	pthread_t releaser;
-	assert_int_equal(
-		pthread_create(&releaser, NULL, release_lock_later, db), 0);
+	// Saving this event ends with the webhook POST
+	int sip = connect_when_listening();
+	assert_true(send(sip, DAEMON_PROBE, sizeof(DAEMON_PROBE) - 1, 0) ==
+		    (ssize_t)(sizeof(DAEMON_PROBE) - 1));
+	struct pollfd posted = { .fd = webhook, .events = POLLIN };
+	assert_int_equal(poll(&posted, 1, 10000), 1);
+	int client = accept(webhook, NULL, NULL);
+	assert_true(client >= 0);
+
+	atomic_store(&webhook_answered, false);
+	pthread_t answerer;
+	assert_int_equal(pthread_create(&answerer, NULL, answer_webhook_later,
+					&client),
+			 0);
 	assert_int_equal(sip_daemon_stop(config), EXIT_SUCCESS);
 
-	// So it was saved before the config could be freed
-	sqlite3_stmt *count = NULL;
-	assert_int_equal(sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM honey",
-					    -1, &count, NULL),
-			 SQLITE_OK);
-	assert_int_equal(sqlite3_step(count), SQLITE_ROW);
-	assert_int_equal(sqlite3_column_int(count, 0), 1);
-	sqlite3_finalize(count);
+	// So the save had finished before the config could be freed
+	assert_true(atomic_load(&webhook_answered));
 
 	sentrypeer_config_destroy(&config);
-	assert_int_equal(pthread_join(releaser, NULL), 0);
-	sqlite3_close(db);
+	assert_int_equal(pthread_join(answerer, NULL), 0);
+	close(client);
+	close(sip);
+	close(webhook);
 	remove(db_file);
 #endif
 }

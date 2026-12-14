@@ -544,9 +544,12 @@ struct SipServer {
     thread: std::thread::JoinHandle<()>,
 }
 
-/// How long shutdown waits for events still being saved: longer than an
-/// insert waits for the database lock
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Stops `rt` once nothing still uses the C config or DHT, which are freed
+/// once shutdown_sip() returns. This waits however long saves take: one
+/// still queued either runs before this returns or never runs.
+fn stop_runtime(rt: tokio::runtime::Runtime) {
+    drop(rt);
+}
 
 /// # Safety
 ///
@@ -774,9 +777,7 @@ pub(crate) extern "C" fn run_sip_server(sentrypeer_c_config: *mut sentrypeer_con
                 }
             }
         });
-        // Events still being saved use the C config, which is freed once
-        // shutdown_sip() returns, so wait for them
-        rt.shutdown_timeout(SHUTDOWN_TIMEOUT);
+        stop_runtime(rt);
     }) {
         Ok(handle) => handle,
         Err(err) => {
@@ -840,7 +841,8 @@ fn packet_to_cstring(buf: &[u8]) -> Option<CString> {
 
 /// Logs a packet. Returns `EXIT_SUCCESS`, `EXIT_FAILURE` if it could not be
 /// parsed, or `SIP_LOG_EVENT_NOT_SAVED` if it was parsed but not saved.
-/// Saving can wait on the database lock, so it runs on a blocking thread.
+/// Saving can wait on the database lock or a webhook, so it runs on a
+/// blocking thread.
 pub async fn log_sip_packet(
     sentrypeer_c_config: SentryPeerConfig,
     buf: Vec<u8>,
@@ -1034,6 +1036,8 @@ mod tests {
     use std::collections::VecDeque;
     use std::net::Ipv4Addr;
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
     use std::task::{Context, Poll};
     use tokio::io::ReadBuf;
 
@@ -1533,6 +1537,60 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(read_chunks(&reads, max).await, (false, bytes.clone()));
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn test_stop_runtime_waits_for_saves() {
+        // One blocking thread, so the second save queues behind the first
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .build()
+            .unwrap_or_else(|err| panic!("Failed to build runtime: {err}"));
+        // Stands in for the C config, freed once shutdown returns
+        let freed = Arc::new(AtomicBool::new(false));
+        let saw_freed = Arc::new(AtomicBool::new(true));
+        let queued_saw_freed = Arc::new(AtomicBool::new(true));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        rt.spawn_blocking({
+            let (freed, saw_freed) = (freed.clone(), saw_freed.clone());
+            move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                saw_freed.store(freed.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+        });
+        let _ = started_rx.recv();
+        rt.spawn_blocking({
+            let (freed, queued_saw_freed) = (freed.clone(), queued_saw_freed.clone());
+            move || queued_saw_freed.store(freed.load(Ordering::SeqCst), Ordering::SeqCst)
+        });
+
+        let (stopped_tx, stopped_rx) = mpsc::channel();
+        let stopper = std::thread::spawn({
+            let freed = freed.clone();
+            move || {
+                stop_runtime(rt);
+                freed.store(true, Ordering::SeqCst);
+                let _ = stopped_tx.send(());
+            }
+        });
+
+        // Shutdown does not return while a save is running
+        assert!(matches!(
+            stopped_rx.recv_timeout(Duration::from_millis(500)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        // It returns once the save finishes
+        let _ = release_tx.send(());
+        assert!(stopped_rx.recv().is_ok());
+        let _ = stopper.join();
+
+        // Neither save ran after the config was freed
+        assert!(!saw_freed.load(Ordering::SeqCst));
+        assert!(!queued_saw_freed.load(Ordering::SeqCst));
     }
 
     #[test]
