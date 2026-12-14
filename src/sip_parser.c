@@ -17,11 +17,22 @@
 #include <string.h>
 #include <syslog.h>
 #include <assert.h>
+#include <pthread.h>
 
 #include "sip_parser.h"
 #include "conf.h"
 
 // http://www.antisip.com/doc/osip2/group__howto__parser.html
+
+// parser_init() builds tables that every parse shares, so concurrent calls
+// race. Run it once.
+static pthread_once_t parser_init_once = PTHREAD_ONCE_INIT;
+static int parser_init_result = -1;
+
+static void sip_parser_init(void)
+{
+	parser_init_result = parser_init();
+}
 
 int sip_message_parser(const char *incoming_sip_message, size_t packet_size,
 		       bad_actor *bad_actor_event,
@@ -39,7 +50,8 @@ int sip_message_parser(const char *incoming_sip_message, size_t packet_size,
 	// https://stackoverflow.com/a/36957123/1072411
 	//
 	// This is needed and not documented in the osip2 library. Argh!!!!
-	if ((parser_init()) < 0) {
+	pthread_once(&parser_init_once, sip_parser_init);
+	if (parser_init_result < 0) {
 		fprintf(stderr, "Cannot initialise osip parser.\n");
 		osip_message_free(parsed_sip_message);
 		return EXIT_FAILURE;

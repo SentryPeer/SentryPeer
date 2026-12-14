@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 
 #define BAD_ACTOR_EVENT_UUID "2ceba0a8-3ac1-426f-9d45-8ecc3f00c21e"
 #define NODE_ID "1f45cc1c-4fd4-11ec-89f0-d05099894ba6"
@@ -276,6 +277,67 @@ void test_db_insert_bad_actor(void **state)
 	bad_actor_destroy(&bad_actor_event);
 	fprintf(stderr, "Freed bad_actor_event.\n");
 	assert_null(bad_actor_event);
+}
+
+#define INSERT_THREADS 8
+#define INSERTS_PER_THREAD 25
+#define CONCURRENT_SOURCE_IP "192.0.2.1"
+
+// Counts failed inserts. No cmocka asserts off the main thread.
+static void *insert_repeatedly(void *arg)
+{
+	sentrypeer_config *config = arg;
+	uintptr_t failures = 0;
+
+	for (int i = 0; i < INSERTS_PER_THREAD; i++) {
+		bad_actor *event = bad_actor_new(
+			0, util_duplicate_string(CONCURRENT_SOURCE_IP), 0, 0, 0,
+			util_duplicate_string("UDP"), 0,
+			util_duplicate_string("passive"), config->node_id);
+		if (db_insert_bad_actor(event, config) != EXIT_SUCCESS) {
+			failures++;
+		}
+		bad_actor_destroy(&event);
+	}
+	return (void *)failures;
+}
+
+// Each insert opens its own connection, as the daemon's threads do
+void test_db_insert_bad_actor_concurrently(void **state)
+{
+	sentrypeer_config *config = *state;
+	assert_non_null(config);
+	config->debug_mode = false;
+	pthread_t threads[INSERT_THREADS];
+	uintptr_t failures = 0;
+
+	for (size_t i = 0; i < INSERT_THREADS; i++) {
+		assert_int_equal(pthread_create(&threads[i], NULL,
+						insert_repeatedly, config),
+				 0);
+	}
+	for (size_t i = 0; i < INSERT_THREADS; i++) {
+		void *result = NULL;
+		assert_int_equal(pthread_join(threads[i], &result), 0);
+		failures += (uintptr_t)result;
+	}
+	assert_int_equal(failures, 0);
+
+	sqlite3 *db;
+	sqlite3_stmt *count_stmt = 0;
+	assert_int_equal(sqlite3_open(config->db_file, &db), SQLITE_OK);
+	assert_int_equal(
+		sqlite3_prepare_v2(
+			db,
+			"SELECT COUNT(*) FROM honey WHERE source_ip = '" CONCURRENT_SOURCE_IP
+			"'",
+			-1, &count_stmt, NULL),
+		SQLITE_OK);
+	assert_int_equal(sqlite3_step(count_stmt), SQLITE_ROW);
+	assert_int_equal(sqlite3_column_int(count_stmt, 0),
+			 INSERT_THREADS * INSERTS_PER_THREAD);
+	sqlite3_finalize(count_stmt);
+	sqlite3_close(db);
 }
 
 // cppcheck-suppress constParameter
