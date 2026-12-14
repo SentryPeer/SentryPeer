@@ -28,6 +28,8 @@
 #include <unistd.h>
 #include <signal.h>
 #include <sys/wait.h>
+#include <pthread.h>
+#include <sqlite3.h>
 #include "../../src/sip_daemon.h"
 #include "../../src/sip_message_event.h"
 #include "../../src/conf.h"
@@ -929,6 +931,60 @@ void test_sip_daemon_replies_when_saving_fails(void **state)
 	pid_t daemon = start_daemon("/nonexistent/test_saving_fails.db");
 	assert_daemon_no_reply(not_sip, sizeof(not_sip) - 1);
 	stop_daemon(daemon);
+}
+
+#if HAVE_RUST != 0
+// Ends the transaction holding the lock on `db` a second later
+static void *release_lock_later(void *db)
+{
+	sleep(1);
+	sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+	return NULL;
+}
+#endif
+
+void test_sip_daemon_shutdown_waits_for_saving(void **state)
+{
+	(void)state; /* unused */
+
+#if HAVE_RUST != 0
+	char const db_file[] = "test_shutdown.db";
+	remove(db_file);
+	sqlite3 *db = NULL;
+	assert_int_equal(sqlite3_open(db_file, &db), SQLITE_OK);
+	assert_int_equal(sqlite3_exec(db, "BEGIN EXCLUSIVE", NULL, NULL, NULL),
+			 SQLITE_OK);
+
+	sentrypeer_config *config = sentrypeer_config_new();
+	assert_non_null(config);
+	config->new_mode = true;
+	util_copy_string(config->db_file, db_file, SENTRYPEER_PATH_MAX);
+	assert_int_equal(run_sip_server(config), EXIT_SUCCESS);
+	usleep(500000);
+
+	// An event that waits for the lock while the server stops
+	char reply[2048];
+	daemon_udp_roundtrip(DAEMON_PROBE, sizeof(DAEMON_PROBE) - 1, reply,
+			     sizeof(reply), NULL);
+	pthread_t releaser;
+	assert_int_equal(
+		pthread_create(&releaser, NULL, release_lock_later, db), 0);
+	assert_int_equal(sip_daemon_stop(config), EXIT_SUCCESS);
+
+	// So it was saved before the config could be freed
+	sqlite3_stmt *count = NULL;
+	assert_int_equal(sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM honey",
+					    -1, &count, NULL),
+			 SQLITE_OK);
+	assert_int_equal(sqlite3_step(count), SQLITE_ROW);
+	assert_int_equal(sqlite3_column_int(count, 0), 1);
+	sqlite3_finalize(count);
+
+	sentrypeer_config_destroy(&config);
+	assert_int_equal(pthread_join(releaser, NULL), 0);
+	sqlite3_close(db);
+	remove(db_file);
+#endif
 }
 
 void test_sip_daemon(void **state)

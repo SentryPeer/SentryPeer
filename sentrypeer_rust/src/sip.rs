@@ -538,6 +538,16 @@ fn setup_tls_acceptor(
     Ok(TlsAcceptor::from(Arc::new(server_config)))
 }
 
+/// What shutdown_sip() needs to stop the server started by run_sip_server()
+struct SipServer {
+    shutdown: oneshot::Sender<String>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+/// How long shutdown waits for events still being saved: longer than an
+/// insert waits for the database lock
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// # Safety
 ///
 /// Nothing is done with the `sentrypeer_config` pointer, it's treated read-only.
@@ -576,7 +586,7 @@ pub(crate) extern "C" fn run_sip_server(sentrypeer_c_config: *mut sentrypeer_con
     let debug_mode = (unsafe { *sentrypeer_config.p }).debug_mode;
     let verbose_mode = (unsafe { *sentrypeer_config.p }).verbose_mode;
 
-    let _std_thread_handle = match thread_builder.spawn(move || {
+    let thread = match thread_builder.spawn(move || {
         handle.block_on(async move {
             let config = load_all_configs(sentrypeer_config);
 
@@ -758,14 +768,15 @@ pub(crate) extern "C" fn run_sip_server(sentrypeer_c_config: *mut sentrypeer_con
                     if debug_mode || verbose_mode {
                         eprintln!("Tokio received a oneshot message to shutdown: {msg:?}");
                     }
-                    // https://docs.rs/tokio/latest/tokio/runtime/struct.Runtime.html#method.shutdown_background
-                    rt.shutdown_background();
                 }
                 Err(_) => {
                     eprintln!("Failed to receive message to shutdown.");
                 }
             }
         });
+        // Events still being saved use the C config, which is freed once
+        // shutdown_sip() returns, so wait for them
+        rt.shutdown_timeout(SHUTDOWN_TIMEOUT);
     }) {
         Ok(handle) => handle,
         Err(err) => {
@@ -774,9 +785,11 @@ pub(crate) extern "C" fn run_sip_server(sentrypeer_c_config: *mut sentrypeer_con
         }
     };
 
-    // Set the pointer to the oneshot channel
     unsafe {
-        (*sentrypeer_c_config).sip_channel = Box::into_raw(Box::new(tx)) as *mut libc::c_void;
+        (*sentrypeer_c_config).sip_channel = Box::into_raw(Box::new(SipServer {
+            shutdown: tx,
+            thread,
+        })) as *mut libc::c_void;
     }
 
     libc::EXIT_SUCCESS
@@ -798,11 +811,18 @@ pub(crate) unsafe extern "C" fn shutdown_sip(sentrypeer_c_config: *const sentryp
             return libc::EXIT_FAILURE;
         }
 
-        let tx = Box::from_raw((*sentrypeer_c_config).sip_channel as *mut oneshot::Sender<String>);
+        let server = Box::from_raw((*sentrypeer_c_config).sip_channel as *mut SipServer);
 
-        // Send the message to the tokio runtime to shutdown
-        if tx.send(String::from("Please shutdown :-)")).is_err() {
+        // The runtime has already stopped if sending fails, so wait either way
+        if server
+            .shutdown
+            .send(String::from("Please shutdown :-)"))
+            .is_err()
+        {
             eprintln!("Failed to send message to tokio runtime to shutdown");
+        }
+        if server.thread.join().is_err() {
+            eprintln!("The SIP server thread panicked");
             return libc::EXIT_FAILURE;
         }
 
