@@ -935,18 +935,14 @@ void test_sip_daemon_replies_when_saving_fails(void **state)
 }
 
 #if HAVE_RUST != 0
-static atomic_bool webhook_answered;
-
-// Answers the webhook POST on `client` after longer than the 10 seconds
-// shutdown used to wait for an event being saved
-static void *answer_webhook_later(void *client)
-{
-	sleep(11);
-	atomic_store(&webhook_answered, true);
-	char const ok[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
-	send(*(int *)client, ok, sizeof(ok) - 1, 0);
-	return NULL;
-}
+// A Rust server with an event being saved, which waits on the reply to its
+// WebHook POST
+struct held_save {
+	sentrypeer_config *config;
+	int webhook;
+	int client;
+	int sip;
+};
 
 // Connects to the Rust TCP listener once it is up
 static int connect_when_listening(void)
@@ -957,7 +953,9 @@ static int connect_when_listening(void)
 	addr.sin_port = htons(atoi(SIP_DAEMON_PORT));
 	for (int i = 0; i < 100; i++) {
 		int sock = socket(AF_INET, SOCK_STREAM, 0);
-		assert_true(sock >= 0);
+		if (sock < 0) {
+			return -1;
+		}
 		if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) ==
 		    0) {
 			return sock;
@@ -965,8 +963,64 @@ static int connect_when_listening(void)
 		close(sock);
 		usleep(50000);
 	}
-	fail_msg("The SIP server did not start listening");
 	return -1;
+}
+
+// No cmocka asserts, as this also runs in a forked child
+static bool hold_save(struct held_save *held)
+{
+	held->webhook = socket(AF_INET, SOCK_STREAM, 0);
+	struct sockaddr_in webhook_addr = { 0 };
+	webhook_addr.sin_family = AF_INET;
+	webhook_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	socklen_t addr_len = sizeof(webhook_addr);
+	if (held->webhook < 0 ||
+	    bind(held->webhook, (struct sockaddr *)&webhook_addr, addr_len) !=
+		    0 ||
+	    listen(held->webhook, 1) != 0 ||
+	    getsockname(held->webhook, (struct sockaddr *)&webhook_addr,
+			&addr_len) != 0) {
+		return false;
+	}
+
+	held->config = sentrypeer_config_new();
+	held->config->new_mode = true;
+	// The Rust daemon only POSTs with OAuth2. A token means none is fetched.
+	held->config->webhook_mode = true;
+	held->config->oauth2_mode = true;
+	held->config->oauth2_access_token = util_duplicate_string("test-token");
+	snprintf(held->config->webhook_url, DNS_MAX_LENGTH + 1,
+		 "http://127.0.0.1:%u/", ntohs(webhook_addr.sin_port));
+	util_copy_string(held->config->db_file, "test_shutdown.db",
+			 SENTRYPEER_PATH_MAX);
+	remove("test_shutdown.db");
+	if (run_sip_server(held->config) != EXIT_SUCCESS) {
+		return false;
+	}
+
+	held->sip = connect_when_listening();
+	if (held->sip < 0 ||
+	    send(held->sip, DAEMON_PROBE, sizeof(DAEMON_PROBE) - 1, 0) !=
+		    (ssize_t)(sizeof(DAEMON_PROBE) - 1)) {
+		return false;
+	}
+	struct pollfd posted = { .fd = held->webhook, .events = POLLIN };
+	if (poll(&posted, 1, 10000) != 1) {
+		return false;
+	}
+	held->client = accept(held->webhook, NULL, NULL);
+	return held->client >= 0;
+}
+
+static atomic_bool webhook_answered;
+
+static void *answer_webhook_later(void *client)
+{
+	sleep(1);
+	atomic_store(&webhook_answered, true);
+	char const ok[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+	send(*(int *)client, ok, sizeof(ok) - 1, 0);
+	return NULL;
 }
 #endif
 
@@ -975,59 +1029,55 @@ void test_sip_daemon_shutdown_waits_for_saving(void **state)
 	(void)state; /* unused */
 
 #if HAVE_RUST != 0
-	// A webhook that accepts the POST but holds off answering
-	int webhook = socket(AF_INET, SOCK_STREAM, 0);
-	assert_true(webhook >= 0);
-	struct sockaddr_in webhook_addr = { 0 };
-	webhook_addr.sin_family = AF_INET;
-	webhook_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	socklen_t addr_len = sizeof(webhook_addr);
-	assert_int_equal(
-		bind(webhook, (struct sockaddr *)&webhook_addr, addr_len), 0);
-	assert_int_equal(listen(webhook, 1), 0);
-	assert_int_equal(getsockname(webhook, (struct sockaddr *)&webhook_addr,
-				     &addr_len),
-			 0);
-
-	char const db_file[] = "test_shutdown.db";
-	remove(db_file);
-	sentrypeer_config *config = sentrypeer_config_new();
-	assert_non_null(config);
-	config->new_mode = true;
-	// The Rust daemon only POSTs with OAuth2. A token means none is fetched.
-	config->webhook_mode = true;
-	config->oauth2_mode = true;
-	config->oauth2_access_token = util_duplicate_string("test-token");
-	snprintf(config->webhook_url, DNS_MAX_LENGTH + 1,
-		 "http://127.0.0.1:%u/", ntohs(webhook_addr.sin_port));
-	util_copy_string(config->db_file, db_file, SENTRYPEER_PATH_MAX);
-	assert_int_equal(run_sip_server(config), EXIT_SUCCESS);
-
-	// Saving this event ends with the webhook POST
-	int sip = connect_when_listening();
-	assert_true(send(sip, DAEMON_PROBE, sizeof(DAEMON_PROBE) - 1, 0) ==
-		    (ssize_t)(sizeof(DAEMON_PROBE) - 1));
-	struct pollfd posted = { .fd = webhook, .events = POLLIN };
-	assert_int_equal(poll(&posted, 1, 10000), 1);
-	int client = accept(webhook, NULL, NULL);
-	assert_true(client >= 0);
+	struct held_save held;
+	assert_true(hold_save(&held));
 
 	atomic_store(&webhook_answered, false);
 	pthread_t answerer;
 	assert_int_equal(pthread_create(&answerer, NULL, answer_webhook_later,
-					&client),
+					&held.client),
 			 0);
-	assert_int_equal(sip_daemon_stop(config), EXIT_SUCCESS);
+	assert_int_equal(sip_daemon_stop(held.config), EXIT_SUCCESS);
 
 	// So the save had finished before the config could be freed
 	assert_true(atomic_load(&webhook_answered));
+	// and stopping again doesn't free the server twice
+	assert_int_equal(sip_daemon_stop(held.config), EXIT_FAILURE);
 
-	sentrypeer_config_destroy(&config);
+	sentrypeer_config_destroy(&held.config);
 	assert_int_equal(pthread_join(answerer, NULL), 0);
-	close(client);
-	close(sip);
-	close(webhook);
-	remove(db_file);
+	close(held.client);
+	close(held.sip);
+	close(held.webhook);
+	remove("test_shutdown.db");
+#endif
+}
+
+void test_sip_daemon_shutdown_exits_after_grace(void **state)
+{
+	(void)state; /* unused */
+
+#if HAVE_RUST != 0
+	pid_t child = fork();
+	assert_true(child >= 0);
+	if (child == 0) {
+		// Ends the child if shutdown hangs
+		alarm(60);
+		struct held_save held;
+		if (!hold_save(&held)) {
+			_exit(2);
+		}
+		// The WebHook never answers, so this shouldn't return
+		sip_daemon_stop(held.config);
+		sentrypeer_config_destroy(&held.config);
+		_exit(EXIT_SUCCESS);
+	}
+
+	int status = 0;
+	assert_int_equal(waitpid(child, &status, 0), child);
+	assert_true(WIFEXITED(status));
+	assert_int_equal(WEXITSTATUS(status), EXIT_FAILURE);
+	remove("test_shutdown.db");
 #endif
 }
 

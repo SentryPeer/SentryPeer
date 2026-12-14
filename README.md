@@ -451,6 +451,10 @@ Here's a screenshot of the database opened using [sqlitebrowser](https://sqliteb
 
 [sqlitebrowser exploring the sentrypeer.db](./screenshots/SentryPeer-sqlitebrowser.png)
 
+#### Stopping SentryPeer
+
+On `SIGINT` or `SIGTERM`, the Rust SIP server (the default) stops taking requests and waits up to 10 seconds for events still being saved, such as a WebHook POST. If any are left, SentryPeer exits at once with status 1 and those events are lost. A service manager may end it sooner: the Docker image uses `STOPSIGNAL SIGKILL`, and systemd sends `SIGKILL` after `TimeoutStopSec`.
+
 ### WebHook
 
 There is a WebHook to POST a [JSON Log Format](#json-log-format) payload to [SentryPeerHQ](https://github.com/SentryPeer/SentryPeerHQ) or

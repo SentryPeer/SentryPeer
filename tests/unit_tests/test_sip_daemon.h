@@ -20,6 +20,7 @@ void test_sip_daemon_unanswered_packets(void **state);
 void test_sip_daemon_replies_when_saving_fails(void **state);
 void test_sip_daemon(void **state);
 void test_sip_daemon_shutdown_waits_for_saving(void **state);
+void test_sip_daemon_shutdown_exits_after_grace(void **state);
 void test_sip_send_reply_correlates_request_headers(void **state);
 void test_sip_send_reply_value_limits(void **state);
 void test_sip_send_reply_largest_reply_fits(void **state);

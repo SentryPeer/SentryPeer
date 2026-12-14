@@ -90,6 +90,7 @@ int main(void)
 		cmocka_unit_test(test_sip_daemon_replies_when_saving_fails),
 		cmocka_unit_test(test_sip_daemon),
 		cmocka_unit_test(test_sip_daemon_shutdown_waits_for_saving),
+		cmocka_unit_test(test_sip_daemon_shutdown_exits_after_grace),
 		cmocka_unit_test(
 			test_sip_send_reply_correlates_request_headers),
 		cmocka_unit_test(test_sip_send_reply_value_limits),
