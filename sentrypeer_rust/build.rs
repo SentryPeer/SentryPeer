@@ -71,6 +71,7 @@ fn main() {
         .allowlist_function("sip_message_event_new|sip_message_event_destroy")
         // sip_daemon.h
         .allowlist_function("sip_log_event")
+        .allowlist_var("SIP_LOG_EVENT_NOT_SAVED")
         // utils.h
         .allowlist_function("util_duplicate_string")
         // bad_actor.h

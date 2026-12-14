@@ -166,7 +166,7 @@ int sip_log_event(sentrypeer_config *config, const sip_message_event *sip_event)
 	if (bad_actor_log(config, bad_actor_event) != EXIT_SUCCESS) {
 		fprintf(stderr, "Logging bad_actor failed.\n");
 		bad_actor_destroy(&bad_actor_event);
-		return EXIT_FAILURE;
+		return SIP_LOG_EVENT_NOT_SAVED;
 	}
 
 // Put on DHT last
@@ -176,7 +176,7 @@ int sip_log_event(sentrypeer_config *config, const sip_message_event *sip_event)
 		fprintf(stderr,
 			"Error saving bad_actor to peer_to_peer_dht.\n");
 		bad_actor_destroy(&bad_actor_event);
-		return EXIT_FAILURE;
+		return SIP_LOG_EVENT_NOT_SAVED;
 	}
 #endif // HAVE_OPENDHT_C
 
@@ -391,39 +391,238 @@ static bool sip_to_has_tag(char const *to)
 	return false;
 }
 
+// Length of the first `len` bytes of `s` up to the first `delim` outside a
+// quoted string
+static size_t sip_unquoted_len(char const *s, size_t len, char delim)
+{
+	bool in_quotes = false;
+
+	for (size_t i = 0; i < len; i++) {
+		if (in_quotes && s[i] == '\\' && i + 1 < len) {
+			i++;
+		} else if (s[i] == '"') {
+			in_quotes = !in_quotes;
+		} else if (s[i] == delim && !in_quotes) {
+			return i;
+		}
+	}
+	return len;
+}
+
+// Where the sent-by of the Via value `via` ends, or NULL if the value does
+// not parse as sent-protocol LWS sent-by (RFC 3261 §20.42). Its host, without
+// IPv6 brackets, goes in `host` and `host_len`.
+static char const *sip_via_sent_by_end(char const *via, char const **host,
+				       size_t *host_len)
+{
+	char const *p = via;
+
+	// sent-protocol is three tokens split by "/", with optional whitespace
+	for (int i = 0; i < 2; i++) {
+		size_t token_len = strcspn(p, "/ \t");
+		if (token_len == 0) {
+			return NULL;
+		}
+		p += token_len;
+		p += strspn(p, " \t");
+		if (*p != '/') {
+			return NULL;
+		}
+		p++;
+		p += strspn(p, " \t");
+	}
+	size_t transport_len = strcspn(p, " \t");
+	if (transport_len == 0 || p[transport_len] == '\0') {
+		return NULL;
+	}
+	p += transport_len;
+	p += strspn(p, " \t");
+
+	// sent-by is a host or an IPv6 reference, then an optional port
+	if (*p == '[') {
+		char const *close = strchr(p, ']');
+		if (close == NULL) {
+			return NULL;
+		}
+		*host = p + 1;
+		*host_len = (size_t)(close - p) - 1;
+		p = close + 1;
+	} else {
+		*host_len = strcspn(p, ":;, \t");
+		if (*host_len == 0) {
+			return NULL;
+		}
+		*host = p;
+		p += *host_len;
+	}
+	if (*p == ':') {
+		p++;
+		p += strspn(p, "0123456789");
+	}
+	return p;
+}
+
+// True if `host`, `host_len` bytes, is the IP address of `source`
+static bool sip_host_is_source(char const *host, size_t host_len,
+			       struct sockaddr const *source)
+{
+	char host_str[INET6_ADDRSTRLEN];
+	unsigned char addr[sizeof(struct in6_addr)];
+
+	if (host_len >= sizeof(host_str)) {
+		return false;
+	}
+	memcpy(host_str, host, host_len);
+	host_str[host_len] = '\0';
+
+	if (source->sa_family == AF_INET) {
+		struct sockaddr_in const *in =
+			(struct sockaddr_in const *)source;
+		return inet_pton(AF_INET, host_str, addr) == 1 &&
+		       memcmp(addr, &in->sin_addr, sizeof(in->sin_addr)) == 0;
+	}
+	if (source->sa_family == AF_INET6) {
+		struct sockaddr_in6 const *in6 =
+			(struct sockaddr_in6 const *)source;
+		return inet_pton(AF_INET6, host_str, addr) == 1 &&
+		       memcmp(addr, &in6->sin6_addr, sizeof(in6->sin6_addr)) ==
+			       0;
+	}
+	return false;
+}
+
+// What the source parameters can add to a Via value: ";received=" and an
+// address, and "=" and a port for the first valueless rport
+#define SIP_VIA_SOURCE_LEN                                                     \
+	(sizeof(";received=") - 1 + INET6_ADDRSTRLEN + sizeof("=65535") - 1)
+
+// Appends `len` bytes of `s` to `out`, which holds `*used` bytes of `size`
+static bool sip_append(char *out, size_t size, size_t *used, char const *s,
+		       size_t len)
+{
+	if (len >= size - *used) {
+		return false;
+	}
+	memcpy(out + *used, s, len);
+	*used += len;
+	out[*used] = '\0';
+	return true;
+}
+
+// The top Via value `via`, `via_len` bytes, with the request's source added:
+// a received parameter if the sent-by host is not the source address (RFC
+// 3261 §18.2.1), and the source port in the first valueless rport, which also
+// needs received (RFC 3581 §4). Returns `via` itself if nothing is added or
+// it does not parse, else `out`. The Rust path does the same.
+static char const *sip_via_with_source(char const *via, size_t via_len,
+				       struct sockaddr const *source,
+				       socklen_t source_len, char *out,
+				       size_t out_size)
+{
+	char const *host = NULL;
+	size_t host_len = 0;
+	char ip[INET6_ADDRSTRLEN];
+	char port[sizeof("65535")];
+	size_t used = 0;
+	bool rport = false;
+
+	char const *sent_by_end = sip_via_sent_by_end(via, &host, &host_len);
+	if (sent_by_end == NULL ||
+	    getnameinfo(source, source_len, ip, sizeof(ip), port, sizeof(port),
+			NI_NUMERICHOST | NI_NUMERICSERV) != 0) {
+		return via;
+	}
+	bool same_host = sip_host_is_source(host, host_len, source);
+	size_t prefix_len = (size_t)(sent_by_end - via);
+	// This via-parm's parameters end at an unquoted comma
+	size_t params_len =
+		sip_unquoted_len(sent_by_end, via_len - prefix_len, ',');
+	char const *p = sent_by_end;
+	char const *params_end = sent_by_end + params_len;
+	size_t before = sip_unquoted_len(p, params_len, ';');
+
+	if (!sip_append(out, out_size, &used, via, prefix_len) ||
+	    !sip_append(out, out_size, &used,
+			";received=", sizeof(";received=") - 1) ||
+	    !sip_append(out, out_size, &used, ip, strnlen(ip, sizeof(ip))) ||
+	    !sip_append(out, out_size, &used, p, before)) {
+		return via;
+	}
+	p += before;
+	while (p < params_end) {
+		p++; // The ';'
+		size_t param_len =
+			sip_unquoted_len(p, (size_t)(params_end - p), ';');
+		size_t name_len = sip_unquoted_len(p, param_len, '=');
+		size_t start = strspn(p, " \t");
+		size_t end = name_len;
+		while (end > start &&
+		       (p[end - 1] == ' ' || p[end - 1] == '\t')) {
+			end--;
+		}
+		char const *name = p + (start < end ? start : end);
+		size_t trimmed = start < end ? end - start : 0;
+		bool ok = true;
+
+		if (trimmed == sizeof("received") - 1 &&
+		    strncasecmp(name, "received", trimmed) == 0) {
+			// Replaced by ours
+		} else if (!rport && name_len == param_len &&
+			   trimmed == sizeof("rport") - 1 &&
+			   strncasecmp(name, "rport", trimmed) == 0) {
+			rport = true;
+			ok = sip_append(out, out_size, &used,
+					";rport=", sizeof(";rport=") - 1) &&
+			     sip_append(out, out_size, &used, port,
+					strnlen(port, sizeof(port)));
+		} else {
+			ok = sip_append(out, out_size, &used, ";", 1) &&
+			     sip_append(out, out_size, &used, p, param_len);
+		}
+		if (!ok) {
+			return via;
+		}
+		p += param_len;
+	}
+	if ((same_host && !rport) ||
+	    !sip_append(out, out_size, &used, params_end,
+			via_len - prefix_len - params_len)) {
+		return via;
+	}
+	return out;
+}
+
 int sip_send_reply(sentrypeer_config const *config,
 		   sip_message_event const *sip_event)
 {
 	// The buffer sizes are the echo limits. The Rust path has the same ones.
 	char via[256];
-	char via_lines[512] = "Via: SIP/2.0/UDP 127.0.0.1:56940\r\n";
+	char top_via[sizeof(via) + SIP_VIA_SOURCE_LEN];
+	char via_lines[512 + SIP_VIA_SOURCE_LEN];
 	size_t via_len = 0;
-	char from[256] = "<sip:sipsak@127.0.0.1>;tag=464eb44f";
-	char to[256] = "<sip:asterisk@127.0.0.1>";
-	char call_id[256] = "1179563087@127.0.0.1";
-	char cseq[64] = "1 OPTIONS";
+	size_t request_via_len = 0;
+	char from[256];
+	char to[256];
+	char call_id[256];
+	char cseq[64];
 	char to_tag[9] = { 0 };
 	char reply[2048];
 
-	// An empty packet is not answered
-	char const *request = sip_event->packet;
-	if (request[0] == '\0') {
-		return EXIT_SUCCESS;
-	}
-
-	// An ACK or a SIP response is never answered (RFC 3261 §17.2.1). The SIP
+	// An ACK or a SIP response is never answered (RFC 3261 §17.2.1). Like
+	// the parser, skip any CRs and LFs before the start line. The SIP
 	// version is case-insensitive (§7.1).
-	while (strncmp(request, "\r\n", 2) == 0) {
-		request += 2;
-	}
+	char const *request = sip_event->packet;
+	request += strspn(request, "\r\n");
 	if (strncmp(request, "ACK ", 4) == 0 ||
 	    strncasecmp(request, "SIP/", 4) == 0) {
 		return EXIT_SUCCESS;
 	}
 
-	// Echo the Vias in order (RFC 3261 §8.2.6.2). A reply that cannot carry
-	// the request's own values cannot be matched to it, so a value or a
-	// Via chain over its limit means no reply.
+	// Echo the Vias in order (RFC 3261 §8.2.6.2), the top one with the
+	// source added for UDP. A reply that cannot carry the request's own
+	// values cannot be matched to it, so a missing header, a value over its
+	// limit or the request's Via lines over 511 bytes means no reply.
+	bool udp = strcmp(sip_event->transport_type, "UDP") == 0;
 	for (size_t n = 0;; n++) {
 		enum sip_header_result result = sip_extract_header_value(
 			sip_event->packet, sip_event->packet_len, "Via",
@@ -431,29 +630,43 @@ int sip_send_reply(sentrypeer_config const *config,
 		if (result == SIP_HEADER_ABSENT) {
 			break;
 		}
+		if (result == SIP_HEADER_TOO_LONG) {
+			return EXIT_SUCCESS;
+		}
+		size_t value_len = strnlen(via, sizeof(via));
+		request_via_len += sizeof("Via: \r\n") - 1 + value_len;
+		if (request_via_len > 511) {
+			return EXIT_SUCCESS;
+		}
+		char const *value = via;
+		if (n == 0 && udp) {
+			value = sip_via_with_source(via, value_len,
+						    sip_event->client_ip_addr,
+						    sip_event->client_addr_len,
+						    top_via, sizeof(top_via));
+		}
 		size_t space = sizeof(via_lines) - via_len;
-		int written = result == SIP_HEADER_FOUND ?
-				      snprintf(via_lines + via_len, space,
-					       "Via: %s\r\n", via) :
-				      -1;
+		int written = snprintf(via_lines + via_len, space,
+				       "Via: %s\r\n", value);
 		if (written < 0 || (size_t)written >= space) {
 			return EXIT_SUCCESS;
 		}
 		via_len += (size_t)written;
 	}
-	if (sip_extract_header_value(sip_event->packet, sip_event->packet_len,
+	if (via_len == 0 ||
+	    sip_extract_header_value(sip_event->packet, sip_event->packet_len,
 				     "From", sizeof("From") - 1, 0, from,
-				     sizeof(from)) == SIP_HEADER_TOO_LONG ||
+				     sizeof(from)) != SIP_HEADER_FOUND ||
 	    sip_extract_header_value(sip_event->packet, sip_event->packet_len,
 				     "To", sizeof("To") - 1, 0, to,
-				     sizeof(to)) == SIP_HEADER_TOO_LONG ||
+				     sizeof(to)) != SIP_HEADER_FOUND ||
 	    sip_extract_header_value(sip_event->packet, sip_event->packet_len,
 				     "Call-ID", sizeof("Call-ID") - 1, 0,
 				     call_id,
-				     sizeof(call_id)) == SIP_HEADER_TOO_LONG ||
+				     sizeof(call_id)) != SIP_HEADER_FOUND ||
 	    sip_extract_header_value(sip_event->packet, sip_event->packet_len,
 				     "CSeq", sizeof("CSeq") - 1, 0, cseq,
-				     sizeof(cseq)) == SIP_HEADER_TOO_LONG) {
+				     sizeof(cseq)) != SIP_HEADER_FOUND) {
 		return EXIT_SUCCESS;
 	}
 
@@ -481,9 +694,10 @@ int sip_send_reply(sentrypeer_config const *config,
 		via_lines, call_id, from, to, to_tag[0] != '\0' ? ";tag=" : "",
 		to_tag, cseq);
 
-	// At most 1940 bytes: 588 fixed, 511 of Via lines, three values of 255,
-	// a 13 byte tag and a CSeq of 63. The check guards later edits, as
-	// sendto() would otherwise read past the buffer.
+	// At most 2001 bytes: 588 fixed, 511 of Via lines and 61 of source
+	// parameters, three values of 255, a 13 byte tag and a CSeq of 63. The
+	// check guards later edits, as sendto() would otherwise read past the
+	// buffer.
 	if (reply_len < 0 || (size_t)reply_len >= sizeof(reply)) {
 		if (config->debug_mode || config->verbose_mode) {
 			fprintf(stderr, "SIP reply too large for buffer.\n");
@@ -843,10 +1057,17 @@ int sip_daemon_init(sentrypeer_config *config)
 
 							dest_ip_address_buffer);
 					assert(sip_event);
-					if (sip_log_event(config, sip_event) !=
-					    EXIT_SUCCESS) {
+					// A packet that was parsed is answered
+					// even if saving it failed
+					int logged = sip_log_event(config,
+								   sip_event);
+					if (logged != EXIT_SUCCESS) {
 						fprintf(stderr,
 							"Failed to log SIP TCP event.\n");
+					}
+					if (logged == EXIT_FAILURE) {
+						sip_message_event_destroy(
+							&sip_event);
 						continue;
 					}
 
@@ -856,7 +1077,6 @@ int sip_daemon_init(sentrypeer_config *config)
 						    EXIT_SUCCESS) {
 							fprintf(stderr,
 								"Error sending SIP reply.\n");
-							continue;
 						}
 					}
 					sip_message_event_destroy(&sip_event);
@@ -1028,10 +1248,17 @@ int sip_daemon_init(sentrypeer_config *config)
 						dest_ip_address_buffer);
 					assert(sip_event);
 
-					if (sip_log_event(config, sip_event) !=
-					    EXIT_SUCCESS) {
+					// A packet that was parsed is answered
+					// even if saving it failed
+					int logged = sip_log_event(config,
+								   sip_event);
+					if (logged != EXIT_SUCCESS) {
 						fprintf(stderr,
 							"Failed to log SIP UDP event.\n");
+					}
+					if (logged == EXIT_FAILURE) {
+						sip_message_event_destroy(
+							&sip_event);
 						continue;
 					}
 
@@ -1041,7 +1268,6 @@ int sip_daemon_init(sentrypeer_config *config)
 						    EXIT_SUCCESS) {
 							fprintf(stderr,
 								"Error sending SIP reply.\n");
-							continue;
 						}
 					}
 					sip_message_event_destroy(&sip_event);

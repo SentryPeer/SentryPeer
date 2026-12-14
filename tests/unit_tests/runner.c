@@ -82,6 +82,9 @@ int main(void)
 		cmocka_unit_test(test_route_regex_check),
 		cmocka_unit_test(test_sip_message_event),
 		cmocka_unit_test(test_sip_daemon_reads_full_buffer),
+		cmocka_unit_test(test_sip_daemon_via_source),
+		cmocka_unit_test(test_sip_daemon_unanswered_packets),
+		cmocka_unit_test(test_sip_daemon_replies_when_saving_fails),
 		cmocka_unit_test(test_sip_daemon),
 		cmocka_unit_test(
 			test_sip_send_reply_correlates_request_headers),
@@ -93,6 +96,7 @@ int main(void)
 		cmocka_unit_test(test_sip_send_reply_header_edge_cases),
 		cmocka_unit_test(test_sip_send_reply_unfolds_headers),
 		cmocka_unit_test(test_sip_send_reply_unanswered_packets),
+		cmocka_unit_test(test_sip_send_reply_via_source),
 		cmocka_unit_test(test_sip_send_reply_ignores_bytes_after_nul),
 		cmocka_unit_test_setup_teardown(test_json_logger,
 						test_setup_sqlite_db,

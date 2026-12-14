@@ -39,8 +39,9 @@ pub async fn handle_udp_connection(
         peer_addr,
         addr,
         "UDP",
-    ) == libc::EXIT_SUCCESS;
-    if !logged {
+    )
+    .await;
+    if logged != libc::EXIT_SUCCESS {
         eprintln!("Failed to log SIP packet");
     }
 
@@ -51,10 +52,11 @@ pub async fn handle_udp_connection(
         );
     }
 
-    // Like the C path, only a packet that was parsed and logged gets a reply
+    // Like the C path, a packet that was parsed gets a reply, even if saving
+    // it failed
     if sip_responsive_mode
-        && logged
-        && let Some(reply) = build_sip_reply(&buf[..bytes_read])
+        && logged != libc::EXIT_FAILURE
+        && let Some(reply) = build_sip_reply(&buf[..bytes_read], peer_addr)
     {
         udp_socket.send_to(&reply, peer_addr).await?;
     }
@@ -65,6 +67,7 @@ pub async fn handle_udp_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::responsive_test_config;
     use crate::{sentrypeer_config_destroy, sentrypeer_config_new};
     use serial_test::serial;
 
@@ -271,5 +274,101 @@ Content-Length: 0\r\n\r\n";
             let mut conf_ptr = sentrypeer_c_config;
             sentrypeer_config_destroy(&mut conf_ptr);
         }
+    }
+
+    /// Runs handle_udp_connection() on `request` and returns the reply, if
+    /// one came within a second, and the client's address
+    async fn exchange(db_file: Option<&str>, request: &[u8]) -> (Option<String>, SocketAddr) {
+        let sentrypeer_c_config = responsive_test_config(db_file);
+        let sentrypeer_config = SentryPeerConfig {
+            p: sentrypeer_c_config,
+        };
+        let server_socket = Arc::new(
+            UdpSocket::bind("127.0.0.1:0")
+                .await
+                .unwrap_or_else(|err| panic!("Failed to bind server UDP socket: {err}")),
+        );
+        let server_addr = server_socket
+            .local_addr()
+            .unwrap_or_else(|err| panic!("Failed to get server address: {err}"));
+        let client_socket = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|err| panic!("Failed to bind client UDP socket: {err}"));
+        let client_addr = client_socket
+            .local_addr()
+            .unwrap_or_else(|err| panic!("Failed to get client address: {err}"));
+
+        if let Err(err) = client_socket.send_to(request, server_addr).await {
+            panic!("Client failed to send UDP packet: {err}");
+        }
+        let mut buf = [0; 1024];
+        let (bytes_read, peer_addr) = server_socket
+            .recv_from(&mut buf)
+            .await
+            .unwrap_or_else(|err| panic!("Server failed to receive UDP packet: {err}"));
+        let res = handle_udp_connection(
+            peer_addr,
+            &mut buf,
+            bytes_read,
+            server_socket.clone(),
+            sentrypeer_config,
+            server_addr,
+        )
+        .await;
+        assert!(res.is_ok());
+
+        let mut reply = [0; 2048];
+        let received = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client_socket.recv_from(&mut reply),
+        )
+        .await;
+        unsafe {
+            let mut conf_ptr = sentrypeer_c_config;
+            sentrypeer_config_destroy(&mut conf_ptr);
+        }
+        let reply = match received {
+            Ok(Ok((len, _))) => Some(String::from_utf8_lossy(&reply[..len]).into_owned()),
+            _ => None,
+        };
+        (reply, client_addr)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_handle_udp_connection_via_source() {
+        // The advertised address and port differ from the client's
+        let request = String::from_utf8_lossy(TEST_SIP_REQUEST).replace(
+            "Via: SIP/2.0/UDP 127.0.0.1:5060;branch",
+            "Via: SIP/2.0/UDP 192.0.2.1:5099;rport;branch",
+        );
+        let (reply, client) = exchange(None, request.as_bytes()).await;
+        let via = format!(
+            "Via: SIP/2.0/UDP 192.0.2.1:5099;received=127.0.0.1;rport={};branch=z9hG4bK-5678\r\n",
+            client.port()
+        );
+        assert!(reply.is_some_and(|reply| reply.contains(&via)));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_handle_udp_connection_saving_and_parsing() {
+        // A request that parses is answered even if saving it fails
+        let db_file = Some("/nonexistent/test-udp-saving-fails.db");
+        let (reply, _) = exchange(db_file, TEST_SIP_REQUEST).await;
+        assert!(reply.is_some_and(|reply| reply.contains("Call-ID: test-udp-call-id-5678@127.0.0.1\r\n")));
+
+        // One the parser rejects is not, and neither is an ACK it accepts
+        // after a bare LF
+        let (reply, _) = exchange(None, b"NOT A SIP REQUEST\r\n\r\n").await;
+        assert!(reply.is_none());
+        let ack = String::from_utf8_lossy(TEST_SIP_REQUEST)
+            .replace(
+                "OPTIONS sip:100@127.0.0.1:5060",
+                "\nACK sip:100@127.0.0.1:5060",
+            )
+            .replace("CSeq: 1 OPTIONS", "CSeq: 1 ACK");
+        let (reply, _) = exchange(None, ack.as_bytes()).await;
+        assert!(reply.is_none());
     }
 }

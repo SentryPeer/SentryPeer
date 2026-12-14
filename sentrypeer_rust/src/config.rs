@@ -29,6 +29,22 @@ pub struct SentryPeerConfig {
 unsafe impl Send for SentryPeerConfig {}
 unsafe impl Sync for SentryPeerConfig {}
 
+/// A responsive C config for tests, saving to `db_file` if given
+#[cfg(test)]
+pub(crate) fn responsive_test_config(db_file: Option<&str>) -> *mut sentrypeer_config {
+    let config = unsafe { crate::sentrypeer_config_new() };
+    assert!(!config.is_null());
+    unsafe {
+        (*config).sip_responsive_mode = true;
+        if let Some(db_file) = db_file {
+            let path = std::ffi::CString::new(db_file).unwrap_or_default();
+            let path = path.as_bytes_with_nul();
+            std::ptr::copy_nonoverlapping(path.as_ptr().cast(), (*config).db_file, path.len());
+        }
+    }
+    config
+}
+
 /// `Config` implements `Default`
 impl Default for Config {
     fn default() -> Self {

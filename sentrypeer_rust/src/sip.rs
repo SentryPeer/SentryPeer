@@ -17,10 +17,11 @@ use socket2::{Domain, Socket, Type};
 use std::ffi::CString;
 use std::hash::{BuildHasher, RandomState};
 use std::io;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::os::raw::c_char;
 use std::sync::{Arc, LazyLock};
-use tokio::io::{AsyncWriteExt, WriteHalf};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, WriteHalf};
 use tokio::net::TcpListener;
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
@@ -80,6 +81,7 @@ fn compact_form(header_name: &str) -> Option<&'static str> {
         "From" => Some("f"),
         "To" => Some("t"),
         "Call-ID" => Some("i"),
+        "Content-Length" => Some("l"),
         _ => None,
     }
 }
@@ -181,55 +183,166 @@ fn to_has_tag(to: &[u8]) -> bool {
     false
 }
 
+/// Splits `bytes` at the first `delim` outside a quoted string.
+fn split_unquoted(bytes: &[u8], delim: u8) -> (&[u8], Option<&[u8]>) {
+    let (mut in_quotes, mut escaped) = (false, false);
+    for (i, &c) in bytes.iter().enumerate() {
+        match c {
+            _ if escaped => escaped = false,
+            b'\\' if in_quotes => escaped = true,
+            b'"' => in_quotes = !in_quotes,
+            _ if c == delim && !in_quotes => return (&bytes[..i], Some(&bytes[i + 1..])),
+            _ => {}
+        }
+    }
+    (bytes, None)
+}
+
+/// Where the sent-by of a Via value ends, and its host without IPv6
+/// brackets, or `None` if the value does not parse as sent-protocol LWS
+/// sent-by (RFC 3261 §20.42).
+fn via_sent_by(via: &[u8]) -> Option<(usize, &[u8])> {
+    // sent-protocol is three tokens split by "/", with optional whitespace
+    let mut rest = via;
+    for _ in 0..2 {
+        let token_len = rest
+            .iter()
+            .position(|b| matches!(b, b'/' | b' ' | b'\t'))
+            .unwrap_or(rest.len());
+        let after = trim_wsp_start(&rest[token_len..]);
+        if token_len == 0 || after.first() != Some(&b'/') {
+            return None;
+        }
+        rest = trim_wsp_start(&after[1..]);
+    }
+    let transport_len = rest.iter().position(|b| matches!(b, b' ' | b'\t'))?;
+    let sent_by = trim_wsp_start(&rest[transport_len..]);
+    let host_len = if sent_by.starts_with(b"[") {
+        sent_by.iter().position(|&b| b == b']')? + 1
+    } else {
+        sent_by
+            .iter()
+            .position(|b| matches!(b, b':' | b';' | b',' | b' ' | b'\t'))
+            .unwrap_or(sent_by.len())
+    };
+    if transport_len == 0 || host_len == 0 {
+        return None;
+    }
+    let mut sent_by_len = host_len;
+    if sent_by.get(host_len) == Some(&b':') {
+        sent_by_len += 1 + sent_by[host_len + 1..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+    }
+    let host = &sent_by[..host_len];
+    let host = host
+        .strip_prefix(b"[")
+        .and_then(|h| h.strip_suffix(b"]"))
+        .unwrap_or(host);
+    Some((via.len() - sent_by.len() + sent_by_len, host))
+}
+
+/// The top Via value with the request's source added: a `received`
+/// parameter if the sent-by host is not the source address (RFC 3261
+/// §18.2.1), and the source port in the first valueless `rport`, which also
+/// needs `received` (RFC 3581 §4). A Via that does not parse is left as it
+/// is. The C path does the same.
+fn via_with_source(via: &[u8], source: SocketAddr) -> Vec<u8> {
+    let Some((sent_by_end, host)) = via_sent_by(via) else {
+        return via.to_vec();
+    };
+    let same_host = std::str::from_utf8(host)
+        .ok()
+        .and_then(|h| h.parse::<IpAddr>().ok())
+        == Some(source.ip());
+
+    // This via-parm's parameters end at an unquoted comma
+    let (params, others) = split_unquoted(&via[sent_by_end..], b',');
+    let (before, mut rest) = split_unquoted(params, b';');
+    let mut kept = before.to_vec();
+    let mut rport = false;
+    while let Some(tail) = rest {
+        let (param, next) = split_unquoted(tail, b';');
+        rest = next;
+        let (name, value) = split_unquoted(param, b'=');
+        let name = trim_wsp_end(trim_wsp_start(name));
+        if name.eq_ignore_ascii_case(b"received") {
+            continue;
+        }
+        kept.push(b';');
+        if !rport && name.eq_ignore_ascii_case(b"rport") && value.is_none() {
+            rport = true;
+            kept.extend(format!("rport={}", source.port()).as_bytes());
+        } else {
+            kept.extend(param);
+        }
+    }
+    if same_host && !rport {
+        return via.to_vec();
+    }
+    let others = others.map_or_else(Vec::new, |o| [b",", o].concat());
+    [
+        &via[..sent_by_end],
+        format!(";received={}", source.ip()).as_bytes(),
+        &kept,
+        &others,
+    ]
+    .concat()
+}
+
 /// Builds a 200 OK that echoes the request's Via/From/To/Call-ID/CSeq
-/// (RFC 3261 §8.2.6). Headers missing from the request get static defaults.
-/// An ACK or a SIP response gets `None`, as neither is ever answered
-/// (RFC 3261 §17.2.1). So does an empty packet, and a request with a header
-/// over its echo limit.
-pub fn build_sip_reply(request: &[u8]) -> Option<Vec<u8>> {
+/// (RFC 3261 §8.2.6), with the request's source added to the top Via.
+/// Returns `None`, so nothing is sent, for an ACK or a SIP response, as
+/// neither is ever answered (RFC 3261 §17.2.1), and for a request that a
+/// reply could not be matched to: one missing any of those headers or with
+/// one over its echo limit.
+pub fn build_sip_reply(request: &[u8], source: SocketAddr) -> Option<Vec<u8>> {
     // Like the C path, ignore everything after the first NUL
     let request = request.split(|&b| b == 0).next().unwrap_or_default();
-    let mut start_line = request;
-    while let Some(rest) = start_line.strip_prefix(b"\r\n") {
-        start_line = rest;
-    }
+    // Like the parser, skip any CRs and LFs before the start line
+    let start = request
+        .iter()
+        .position(|b| !matches!(b, b'\r' | b'\n'))
+        .unwrap_or(request.len());
+    let start_line = &request[start..];
     // The SIP version is case-insensitive (RFC 3261 §7.1)
     let is_response = start_line
         .get(..4)
         .is_some_and(|p| p.eq_ignore_ascii_case(b"SIP/"));
-    if request.is_empty() || start_line.starts_with(b"ACK ") || is_response {
+    if start_line.starts_with(b"ACK ") || is_response {
         return None;
     }
-    // A reply that cannot carry the request's own values cannot be matched
-    // to it, so a value or a Via chain over its limit means no reply. A
-    // missing header gets the default.
-    let header = |name: &'static str, max_len: usize, default: &'static str| match header_values(
-        request, name,
-    )
-    .into_iter()
-    .next()
-    {
-        Some(value) if value.len() > max_len => None,
-        Some(value) => Some(value),
-        None => Some(default.as_bytes().to_vec()),
+    let header = |name: &str, max_len: usize| {
+        header_values(request, name)
+            .into_iter()
+            .next()
+            .filter(|value| value.len() <= max_len)
     };
 
-    // Echo the Vias in order (RFC 3261 §8.2.6.2)
+    // Echo the Vias in order (RFC 3261 §8.2.6.2). The limit counts the
+    // request's own Via lines.
     let mut via = Vec::new();
-    for value in header_values(request, "Via") {
-        let line = [b"Via: ", value.as_slice(), b"\r\n"].concat();
-        if value.len() > MAX_VALUE_LEN || via.len() + line.len() > MAX_VIA_LINES_LEN {
+    let mut request_via_len = 0;
+    for (n, value) in header_values(request, "Via").into_iter().enumerate() {
+        request_via_len += b"Via: \r\n".len() + value.len();
+        if value.len() > MAX_VALUE_LEN || request_via_len > MAX_VIA_LINES_LEN {
             return None;
         }
-        via.extend(line);
+        let value = if n == 0 {
+            via_with_source(&value, source)
+        } else {
+            value
+        };
+        via.extend([b"Via: ", value.as_slice(), b"\r\n"].concat());
     }
     if via.is_empty() {
-        via.extend(b"Via: SIP/2.0/UDP 127.0.0.1:56940\r\n");
+        return None;
     }
-    let from = header("From", MAX_VALUE_LEN, "<sip:sipsak@127.0.0.1>;tag=464eb44f")?;
-    let to = header("To", MAX_VALUE_LEN, "<sip:asterisk@127.0.0.1>")?;
-    let call_id = header("Call-ID", MAX_VALUE_LEN, "1179563087@127.0.0.1")?;
-    let cseq = header("CSeq", MAX_CSEQ_LEN, "1 OPTIONS")?;
+    let from = header("From", MAX_VALUE_LEN)?;
+    let to = header("To", MAX_VALUE_LEN)?;
+    let call_id = header("Call-ID", MAX_VALUE_LEN)?;
+    let cseq = header("CSeq", MAX_CSEQ_LEN)?;
 
     // A final response needs a To tag (RFC 3261 §8.2.6.2)
     let tag = if to_has_tag(&to) {
@@ -267,17 +380,97 @@ const REPLY_TAIL: &str = "Accept: application/sdp, application/dialog-info+xml, 
      Server: FPBX-17.0.32(22.6.0)\r\n\
      Content-Length:  0\r\n\r\n";
 
+/// The longest request read from a TCP or TLS stream. A longer one is
+/// logged as far as it was read, but not answered.
+pub const MAX_STREAM_MESSAGE_LEN: usize = 64 * 1024;
+
+/// How long a TCP or TLS client has for the TLS handshake, and then to send
+/// a whole request
+pub const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The body length of a request whose headers are complete: its
+/// Content-Length, or 0 if it has none. `None` if it is not a number, or
+/// its Content-Length headers disagree.
+fn content_length(headers: &[u8]) -> Option<usize> {
+    let mut length = None;
+    for value in header_values(headers, "Content-Length") {
+        if !value.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let value = std::str::from_utf8(&value).ok()?.parse::<usize>().ok()?;
+        if length.is_some_and(|length| length != value) {
+            return None;
+        }
+        length = Some(value);
+    }
+    Some(length.unwrap_or(0))
+}
+
+/// Reads one request from a stream into `buf`: its headers up to the blank
+/// line, then Content-Length bytes of body (RFC 3261 §18.3). Returns true if
+/// `buf` then holds exactly one whole request, and false if the stream
+/// ended or failed first, the request would be longer than `max_len`, or
+/// its Content-Length is not valid. `buf` keeps whatever was read.
+pub async fn read_sip_message<R>(reader: &mut R, buf: &mut Vec<u8>, max_len: usize) -> bool
+where
+    R: AsyncRead + Unpin,
+{
+    let mut chunk = [0; 4096];
+    // Where the start line begins, and where to look for the blank line
+    // next, so each byte is scanned once
+    let mut start = 0;
+    let mut searched = 0;
+    let mut len = None;
+    loop {
+        if len.is_none() {
+            // CRLFs before the start line are ignored (RFC 3261 §7.5)
+            start += buf[start..]
+                .iter()
+                .position(|b| !matches!(b, b'\r' | b'\n'))
+                .unwrap_or(buf.len() - start);
+            let from = searched.max(start);
+            if let Some(at) = buf[from..].windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers_end = from + at + 4;
+                len = content_length(&buf[..headers_end])
+                    .and_then(|body_len| headers_end.checked_add(body_len))
+                    .filter(|&len| len <= max_len);
+                if len.is_none() {
+                    return false;
+                }
+            } else if buf.len() >= max_len {
+                return false;
+            } else {
+                searched = buf.len().saturating_sub(3);
+            }
+        }
+        if let Some(len) = len
+            && buf.len() >= len
+        {
+            buf.truncate(len);
+            return true;
+        }
+        let want = chunk.len().min(max_len - buf.len());
+        match reader.read(&mut chunk[..want]).await {
+            Ok(0) | Err(_) => return false,
+            Ok(read) => buf.extend_from_slice(&chunk[..read]),
+        }
+    }
+}
+
 // Allow any type that implements AsyncWriteExt so we can use tokio::net::TcpStream for TCP
 // and tokio_rustls::TlsStream<tokio::net::TcpStream> for TLS, e.g. WriteHalf<TlsStream<TcpStream>
-pub async fn gen_sip_reply<T>(mut writer: WriteHalf<T>, request: &[u8])
+pub async fn gen_sip_reply<T>(mut writer: WriteHalf<T>, request: &[u8], source: SocketAddr)
 where
     T: AsyncWriteExt,
 {
-    let Some(reply) = build_sip_reply(request) else {
+    let Some(reply) = build_sip_reply(request, source) else {
         return;
     };
+    // Shutting down flushes the reply, and ends a TLS session cleanly
     if let Err(err) = writer.write_all(&reply).await {
         eprintln!("Failed to write SIP reply: {err}");
+    } else if let Err(err) = writer.shutdown().await {
+        eprintln!("Failed to shut down after the SIP reply: {err}");
     }
 }
 
@@ -625,7 +818,32 @@ fn packet_to_cstring(buf: &[u8]) -> Option<CString> {
     CString::new(bytes).ok()
 }
 
-pub fn log_sip_packet(
+/// Logs a packet. Returns `EXIT_SUCCESS`, `EXIT_FAILURE` if it could not be
+/// parsed, or `SIP_LOG_EVENT_NOT_SAVED` if it was parsed but not saved.
+/// Saving can wait on the database lock, so it runs on a blocking thread.
+pub async fn log_sip_packet(
+    sentrypeer_c_config: SentryPeerConfig,
+    buf: Vec<u8>,
+    bytes_read: usize,
+    peer_addr: SocketAddr,
+    listen_addr: SocketAddr,
+    transport_type: &'static str,
+) -> i32 {
+    tokio::task::spawn_blocking(move || {
+        log_sip_packet_blocking(
+            sentrypeer_c_config,
+            buf,
+            bytes_read,
+            peer_addr,
+            listen_addr,
+            transport_type,
+        )
+    })
+    .await
+    .unwrap_or(libc::EXIT_FAILURE)
+}
+
+fn log_sip_packet_blocking(
     sentrypeer_c_config: SentryPeerConfig,
     buf: Vec<u8>,
     bytes_read: usize,
@@ -718,7 +936,8 @@ pub fn log_sip_packet(
             dest_ip_addr_ptr,
         );
 
-        if sip_log_event(sentrypeer_c_config, sip_message) != libc::EXIT_SUCCESS {
+        let logged = sip_log_event(sentrypeer_c_config, sip_message);
+        if logged != libc::EXIT_SUCCESS {
             eprintln!("Failed to log SIP message event");
 
             // Clean up
@@ -740,7 +959,7 @@ pub fn log_sip_packet(
             (*sip_message).dest_ip_addr_str = std::ptr::null_mut();
             sip_message_event_destroy(&mut sip_message);
 
-            return libc::EXIT_FAILURE;
+            return logged;
         }
 
         // Clean up
@@ -792,30 +1011,51 @@ mod tests {
     use super::*;
     use crate::{sentrypeer_config_destroy, sentrypeer_config_new};
 
-    const DEFAULT_CALL_ID: &str = "Call-ID: 1179563087@127.0.0.1\r\n";
+    use std::collections::VecDeque;
+    use std::net::Ipv4Addr;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::ReadBuf;
+
+    /// Where the test requests come from
+    const SOURCE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000);
+
+    // Headers a reply needs, to complete the requests below. Values that are
+    // not SIP Vias are echoed as they are.
+    const VIA_V: &str = "Via: v\r\n";
+    const ALL_BUT_VIA: &str = "From: f\r\nTo: t\r\nCall-ID: c\r\nCSeq: 1 OPTIONS\r\n";
 
     fn reply_for(request: &[u8]) -> String {
-        String::from_utf8_lossy(&build_sip_reply(request).unwrap_or_default()).into_owned()
+        String::from_utf8_lossy(&build_sip_reply(request, SOURCE).unwrap_or_default()).into_owned()
     }
 
-    /// Reply to an OPTIONS request that has `headers` after the request line
+    /// Reply to an OPTIONS request with `headers`, then a Via, From, To,
+    /// Call-ID and CSeq. The first value of each counts, so `headers` can
+    /// set any but the Via.
     fn reply_with(headers: &str) -> String {
-        reply_for(format!("OPTIONS sip:x SIP/2.0\r\n{headers}\r\n").as_bytes())
+        reply_for(format!("OPTIONS sip:x SIP/2.0\r\n{headers}{VIA_V}{ALL_BUT_VIA}\r\n").as_bytes())
+    }
+
+    /// The same, with the Vias in `headers` only
+    fn reply_with_vias(headers: &str) -> String {
+        reply_for(format!("OPTIONS sip:x SIP/2.0\r\n{headers}{ALL_BUT_VIA}\r\n").as_bytes())
     }
 
     #[test]
     fn test_reply_correlates_headers() {
-        let reply = reply_with(
-            "Via: SIP/2.0/UDP 0.0.0.0:55123;branch=z9hG4bK-x\r\n\
-             From: <sip:probe@0.0.0.0>;tag=abc\r\n\
-             To: <sip:1000@127.0.0.1>\r\n\
-             Call-ID: call-id-1\r\n\
-             CSeq: 42 OPTIONS\r\n",
+        let reply = reply_for(
+            b"OPTIONS sip:1000@127.0.0.1 SIP/2.0\r\n\
+              Via: SIP/2.0/UDP 0.0.0.0:55123;branch=z9hG4bK-x\r\n\
+              From: <sip:probe@0.0.0.0>;tag=abc\r\n\
+              To: <sip:1000@127.0.0.1>\r\n\
+              Call-ID: call-id-1\r\n\
+              CSeq: 42 OPTIONS\r\n\r\n",
         );
 
         assert!(reply.starts_with("SIP/2.0 200 OK\r\n"));
         for line in [
-            "Via: SIP/2.0/UDP 0.0.0.0:55123;branch=z9hG4bK-x",
+            // The sent-by host is not the source address (RFC 3261 §18.2.1)
+            "Via: SIP/2.0/UDP 0.0.0.0:55123;received=127.0.0.1;branch=z9hG4bK-x",
             "From: <sip:probe@0.0.0.0>;tag=abc",
             "Call-ID: call-id-1",
             "CSeq: 42 OPTIONS",
@@ -830,12 +1070,105 @@ mod tests {
 
     #[test]
     fn test_unanswered_packets() {
-        // An empty datagram or a zero-byte read
-        assert!(build_sip_reply(b"").is_none());
-        assert!(build_sip_reply(b"ACK sip:x SIP/2.0\r\nCall-ID: a\r\n\r\n").is_none());
-        assert!(build_sip_reply(b"\r\nACK sip:x SIP/2.0\r\n\r\n").is_none());
-        assert!(build_sip_reply(b"SIP/2.0 200 OK\r\nCall-ID: a\r\n\r\n").is_none());
-        assert!(build_sip_reply(b"sip/2.0 200 OK\r\nCall-ID: a\r\n\r\n").is_none());
+        // Each is a whole request but for what keeps it from being answered
+        let all = format!("{VIA_V}{ALL_BUT_VIA}\r\n");
+        let unanswered = [
+            String::new(),
+            "\r\n".to_string(),
+            "\r\n\r\n".to_string(),
+            "not a SIP request at all".to_string(),
+            // An ACK or a response (RFC 3261 §17.2.1), after any CRs and LFs
+            format!("ACK sip:x SIP/2.0\r\n{all}"),
+            format!("\r\nACK sip:x SIP/2.0\r\n{all}"),
+            format!("\nACK sip:x SIP/2.0\r\n{all}"),
+            format!("\r\r\nACK sip:x SIP/2.0\r\n{all}"),
+            format!("SIP/2.0 200 OK\r\n{all}"),
+            format!("sip/2.0 200 OK\r\n{all}"),
+            // Headers a reply cannot be matched without
+            format!("OPTIONS sip:x SIP/2.0\r\n{ALL_BUT_VIA}\r\n"),
+            "OPTIONS sip:x SIP/2.0\r\nVia: v\r\nTo: t\r\nCall-ID: c\r\nCSeq: 1 OPTIONS\r\n\r\n"
+                .to_string(),
+            "OPTIONS sip:x SIP/2.0\r\nVia: v\r\nFrom: f\r\nCall-ID: c\r\nCSeq: 1 OPTIONS\r\n\r\n"
+                .to_string(),
+            "OPTIONS sip:x SIP/2.0\r\nVia: v\r\nFrom: f\r\nTo: t\r\nCSeq: 1 OPTIONS\r\n\r\n"
+                .to_string(),
+            "OPTIONS sip:x SIP/2.0\r\nVia: v\r\nFrom: f\r\nTo: t\r\nCall-ID: c\r\n\r\n".to_string(),
+            // Headers not split by CRLF are not found (RFC 3261 §7)
+            "OPTIONS sip:x SIP/2.0\nVia: v\nFrom: f\nTo: t\nCall-ID: c\nCSeq: 1 OPTIONS\n\n"
+                .to_string(),
+            "OPTIONS sip:x SIP/2.0\rVia: v\rFrom: f\rTo: t\rCall-ID: c\rCSeq: 1 OPTIONS\r\r"
+                .to_string(),
+        ];
+        for packet in unanswered {
+            assert!(
+                build_sip_reply(packet.as_bytes(), SOURCE).is_none(),
+                "{packet:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_reply_via_source() {
+        let cases = [
+            // The sent-by host is the source, so nothing is added
+            (
+                "SIP/2.0/UDP 127.0.0.1:5099;branch=z9hG4bK-a",
+                "SIP/2.0/UDP 127.0.0.1:5099;branch=z9hG4bK-a",
+            ),
+            // A domain name or another address gets received (RFC 3261
+            // §18.2.1), right after sent-by
+            (
+                "SIP/2.0/UDP host.example;branch=z9hG4bK-a",
+                "SIP/2.0/UDP host.example;received=127.0.0.1;branch=z9hG4bK-a",
+            ),
+            (
+                "SIP / 2.0 / UDP  192.0.2.1:5099 ;branch=z9hG4bK-a",
+                "SIP / 2.0 / UDP  192.0.2.1:5099;received=127.0.0.1 ;branch=z9hG4bK-a",
+            ),
+            (
+                "SIP/2.0/UDP [2001:db8::1]:5099;branch=z9hG4bK-a",
+                "SIP/2.0/UDP [2001:db8::1]:5099;received=127.0.0.1;branch=z9hG4bK-a",
+            ),
+            // A valueless rport gets the port, and received even for the
+            // same address (RFC 3581 §4). Only the first one.
+            (
+                "SIP/2.0/UDP 127.0.0.1:5099;rport;branch=z9hG4bK-a",
+                "SIP/2.0/UDP 127.0.0.1:5099;received=127.0.0.1;rport=40000;branch=z9hG4bK-a",
+            ),
+            (
+                "SIP/2.0/UDP 192.0.2.1;branch=z9hG4bK-a; RPORT ;rport",
+                "SIP/2.0/UDP 192.0.2.1;received=127.0.0.1;branch=z9hG4bK-a;rport=40000;rport",
+            ),
+            (
+                "SIP/2.0/UDP 192.0.2.1;rport=1;branch=z9hG4bK-a",
+                "SIP/2.0/UDP 192.0.2.1;received=127.0.0.1;rport=1;branch=z9hG4bK-a",
+            ),
+            // The request's own received is replaced
+            (
+                "SIP/2.0/UDP 192.0.2.1;received=192.0.2.9;branch=z9hG4bK-a",
+                "SIP/2.0/UDP 192.0.2.1;received=127.0.0.1;branch=z9hG4bK-a",
+            ),
+            // Only the first via-parm changes, and quoted ; and , are kept
+            (
+                "SIP/2.0/UDP 192.0.2.1;x=\";,\";rport, SIP/2.0/UDP 192.0.2.2;rport",
+                "SIP/2.0/UDP 192.0.2.1;received=127.0.0.1;x=\";,\";rport=40000, SIP/2.0/UDP 192.0.2.2;rport",
+            ),
+            // One that does not parse is echoed as it is
+            ("SIP/2.0/UDP", "SIP/2.0/UDP"),
+            ("SIP/2.0/UDP ;rport", "SIP/2.0/UDP ;rport"),
+            (
+                "SIP/2.0/UDP [2001:db8::1;rport",
+                "SIP/2.0/UDP [2001:db8::1;rport",
+            ),
+        ];
+        // Only the top Via changes
+        for (via, expected) in cases {
+            let reply = reply_with_vias(&format!(
+                "Via: {via}\r\nVia: SIP/2.0/UDP 192.0.2.3;rport\r\n"
+            ));
+            let lines = format!("\r\nVia: {expected}\r\nVia: SIP/2.0/UDP 192.0.2.3;rport\r\n");
+            assert!(reply.contains(&lines), "{via}");
+        }
     }
 
     #[test]
@@ -843,9 +1176,16 @@ mod tests {
         fn contains(reply: &[u8], part: &[u8]) -> bool {
             reply.windows(part.len()).any(|w| w == part)
         }
-        fn reply_with(headers: &[u8]) -> Vec<u8> {
-            let request = [b"OPTIONS sip:x SIP/2.0\r\n", headers, b"\r\n"].concat();
-            build_sip_reply(&request).unwrap_or_default()
+        fn reply_with(headers: &[u8], vias: &[u8]) -> Vec<u8> {
+            let request = [
+                b"OPTIONS sip:x SIP/2.0\r\n",
+                headers,
+                vias,
+                ALL_BUT_VIA.as_bytes(),
+                b"\r\n",
+            ]
+            .concat();
+            build_sip_reply(&request, SOURCE).unwrap_or_default()
         }
 
         // The limits count bytes, so 0xff (invalid UTF-8) is no different
@@ -854,6 +1194,7 @@ mod tests {
             let line = |name: &str, len: usize, end: &str| {
                 [name.as_bytes(), b": ", &a(len), end.as_bytes()].concat()
             };
+            let via = VIA_V.as_bytes();
 
             // A value at the limit is echoed, one byte over means no reply
             let fields = [
@@ -863,33 +1204,39 @@ mod tests {
                 ("CSeq", MAX_CSEQ_LEN, "\r\n"),
             ];
             for (name, limit, end) in fields {
-                let reply = reply_with(&line(name, limit, "\r\n"));
+                let reply = reply_with(&line(name, limit, "\r\n"), via);
                 assert!(contains(&reply, &line(name, limit, end)), "{name} {fill}");
-                let reply = reply_with(&line(name, limit + 1, "\r\n"));
+                let reply = reply_with(&line(name, limit + 1, "\r\n"), via);
                 assert!(reply.is_empty(), "{name} {fill}");
             }
 
             // Via lines of 255 + 256 bytes fill the limit exactly
             let (first, second) = (line("Via", 248, "\r\n"), line("Via", 249, "\r\n"));
-            let reply = reply_with(&[first.as_slice(), &second].concat());
+            let reply = reply_with(b"", &[first.as_slice(), &second].concat());
             assert!(contains(
                 &reply,
                 &[b"\r\n", first.as_slice(), &second, b"Call-ID: "].concat()
             ));
             // One byte more, or one over-long Via, means no reply
-            let reply = reply_with(&[first.as_slice(), &line("Via", 250, "\r\n")].concat());
+            let reply = reply_with(b"", &[first.as_slice(), &line("Via", 250, "\r\n")].concat());
             assert!(reply.is_empty());
-            let reply = reply_with(&[b"Via: b\r\n", line("Via", 256, "\r\n").as_slice()].concat());
+            let reply = reply_with(
+                b"",
+                &[b"Via: b\r\n", line("Via", 256, "\r\n").as_slice()].concat(),
+            );
             assert!(reply.is_empty());
         }
     }
 
     #[test]
     fn test_to_tag_is_stable_per_request() {
-        let invite = b"INVITE sip:x SIP/2.0\r\nVia: a\r\nCall-ID: b\r\nCSeq: 1 INVITE\r\n\r\n";
-        let other = b"INVITE sip:x SIP/2.0\r\nVia: a\r\nCall-ID: c\r\nCSeq: 1 INVITE\r\n\r\n";
+        let invite =
+            b"INVITE sip:x SIP/2.0\r\nVia: a\r\nFrom: f\r\nTo: t\r\nCall-ID: b\r\nCSeq: 1 INVITE\r\n\r\n";
+        let other =
+            b"INVITE sip:x SIP/2.0\r\nVia: a\r\nFrom: f\r\nTo: t\r\nCall-ID: c\r\nCSeq: 1 INVITE\r\n\r\n";
 
         // A retransmission gets the same tag, another request a new one
+        assert!(reply_for(invite).contains("To: t;tag="));
         assert_eq!(reply_for(invite), reply_for(invite));
         assert_ne!(
             reply_for(invite),
@@ -924,51 +1271,56 @@ mod tests {
     }
 
     #[test]
-    fn test_reply_defaults_on_malformed_request() {
-        let reply = reply_for(b"not a real SIP request at all");
-
-        assert!(reply.starts_with("SIP/2.0 200 OK\r\n"));
-        assert!(reply.contains(DEFAULT_CALL_ID));
-    }
-
-    #[test]
     fn test_reply_header_parsing() {
-        // Whitespace around the colon, and a stray LF or NUL ending a value
+        // Whitespace around the colon, and a stray LF ending a value
         let echoed = [
-            ("Via : v1\r\n", "Via: v1\r\n"),
             ("Call-ID:\tb\r\n", "Call-ID: b\r\n"),
             ("Call-ID: d\nX: 1\r\n", "Call-ID: d\r\n"),
-            ("Call-ID: e\0f\r\n", "Call-ID: e\r\n"),
         ];
         for (headers, line) in echoed {
             assert!(reply_with(headers).contains(line), "{headers:?}");
         }
-        let reply = reply_with("Call-ID: a\0b\r\nCSeq: 7 OPTIONS\r\n");
-        assert!(reply.contains("Call-ID: a\r\n"));
-        assert!(reply.contains("CSeq: 1 OPTIONS\r\n"));
+        let reply = reply_with_vias("Via : SIP/2.0/UDP 1.2.3.4:9\r\n");
+        assert!(reply.contains("Via: SIP/2.0/UDP 1.2.3.4:9;received=127.0.0.1\r\n"));
+
+        // Everything after a NUL is ignored, so a header there is missing
+        let head = format!("OPTIONS sip:x SIP/2.0\r\n{VIA_V}From: f\r\nTo: t\r\n");
+        let reply = reply_for(format!("{head}CSeq: 7 OPTIONS\r\nCall-ID: e\0f\r\n\r\n").as_bytes());
+        assert!(reply.contains("Call-ID: e\r\n"));
+        let request = format!("{head}Call-ID: a\0b\r\nCSeq: 7 OPTIONS\r\n\r\n");
+        assert!(build_sip_reply(request.as_bytes(), SOURCE).is_none());
 
         // Every Via is echoed, in order
-        let reply = reply_with("Via: a\r\nVia: b\r\n");
+        let reply = reply_with_vias("Via: a\r\nVia: b\r\n");
         assert!(reply.contains("\r\nVia: a\r\nVia: b\r\nCall-ID: "));
 
         // Compact header names (RFC 3261 §7.3.3)
-        let reply = reply_with("v: a\r\nVia: b\r\nf: c\r\nt: d;tag=e\r\ni: g\r\n");
+        let reply = reply_with_vias("v: a\r\nVia: b\r\nf: c\r\nt: d;tag=e\r\ni: g\r\n");
         assert!(reply.contains("\r\nVia: a\r\nVia: b\r\nCall-ID: g\r\nFrom: c\r\nTo: d;tag=e\r\n"));
 
-        // A header in the body, and empty or blank values, fall back
-        for headers in [
-            "Via: v\r\n\r\nCall-ID: x\r\n",
-            "Call-ID:\r\n",
-            "Call-ID: \t \r\n",
-        ] {
-            assert!(reply_with(headers).contains(DEFAULT_CALL_ID), "{headers:?}");
+        // A header in the body is not echoed, and empty or blank values are
+        // skipped
+        let reply = reply_for(
+            format!("OPTIONS sip:x SIP/2.0\r\n{VIA_V}{ALL_BUT_VIA}\r\nCall-ID: x\r\n").as_bytes(),
+        );
+        assert!(reply.contains("Call-ID: c\r\n"));
+        for headers in ["Call-ID:\r\n", "Call-ID: \t \r\n"] {
+            assert!(
+                reply_with(headers).contains("Call-ID: c\r\n"),
+                "{headers:?}"
+            );
         }
 
         // Leading CRLF, and a request line without a colon
-        let reply = reply_for(b"\r\nOPTIONS sip:x SIP/2.0\r\nCall-ID: a\r\n\r\n");
+        let reply = reply_for(
+            format!("\r\nOPTIONS sip:x SIP/2.0\r\nCall-ID: a\r\n{VIA_V}{ALL_BUT_VIA}\r\n")
+                .as_bytes(),
+        );
         assert!(reply.contains("Call-ID: a\r\n"));
-        let reply = reply_for(b"OPTIONS * SIP/2.0\r\nCall-ID: c\r\n\r\n");
-        assert!(reply.contains("Call-ID: c\r\n"));
+        let reply = reply_for(
+            format!("OPTIONS * SIP/2.0\r\nCall-ID: s\r\n{VIA_V}{ALL_BUT_VIA}\r\n").as_bytes(),
+        );
+        assert!(reply.contains("Call-ID: s\r\n"));
     }
 
     #[test]
@@ -1012,21 +1364,155 @@ mod tests {
         assert!(reply_with(&header).contains(&format!("\r\nFrom: {value}\r\n")));
 
         // One byte over means no reply
-        let request = format!("OPTIONS sip:x SIP/2.0\r\n{}\r\n", from(228).0);
-        assert!(build_sip_reply(request.as_bytes()).is_none());
+        assert!(reply_with(&from(228).0).is_empty());
     }
 
     #[test]
     fn test_reply_invalid_utf8_in_to() {
-        let head = &b"OPTIONS sip:x SIP/2.0\r\nCall-ID: c\r\nTo: <sip:x>;"[..];
+        let head = format!(
+            "OPTIONS sip:x SIP/2.0\r\n{VIA_V}From: f\r\nCSeq: 1 OPTIONS\r\nCall-ID: c\r\nTo: <sip:x>;"
+        );
         // Multi-byte characters that straddle byte 3 and byte 4 of the parameter
         for tail in [
             &b"\xff\xff\r\n\r\n"[..],
             &b"\xc3\xa9\xe2\x82\xac\r\n\r\n"[..],
             &b"\xc3\xa9a\xe2\x82\xac\r\n\r\n"[..],
         ] {
-            assert!(reply_for(&[head, tail].concat()).contains("Call-ID: c\r\n"));
+            assert!(reply_for(&[head.as_bytes(), tail].concat()).contains("Call-ID: c\r\n"));
         }
+    }
+
+    /// Hands out `chunks` one read at a time, then EOF, or an error if `fail`
+    struct Chunks(VecDeque<Vec<u8>>, bool);
+
+    impl AsyncRead for Chunks {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if let Some(mut chunk) = self.0.pop_front() {
+                let n = chunk.len().min(buf.remaining());
+                buf.put_slice(&chunk[..n]);
+                if n < chunk.len() {
+                    self.0.push_front(chunk.split_off(n));
+                }
+            } else if self.1 {
+                return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Reads `chunks` with read_sip_message(). Returns whether it was a whole
+    /// request, and what was kept.
+    async fn read_chunks(chunks: &[&[u8]], max_len: usize) -> (bool, Vec<u8>) {
+        read_chunks_then(chunks, max_len, false).await
+    }
+
+    async fn read_chunks_then(chunks: &[&[u8]], max_len: usize, fail: bool) -> (bool, Vec<u8>) {
+        let mut reader = Chunks(chunks.iter().map(|c| c.to_vec()).collect(), fail);
+        let mut buf = Vec::new();
+        let complete = read_sip_message(&mut reader, &mut buf, max_len).await;
+        (complete, buf)
+    }
+
+    #[tokio::test]
+    async fn test_read_sip_message() {
+        let head = format!("INVITE sip:x SIP/2.0\r\n{VIA_V}{ALL_BUT_VIA}");
+        let with_body =
+            |len: &str, body: &str| format!("{head}Content-Length: {len}\r\n\r\n{body}");
+        let body = "b".repeat(3000);
+        let large = with_body("3000", &body);
+        let max = MAX_STREAM_MESSAGE_LEN;
+
+        // Whole requests, however the reads split them
+        let whole = format!("{head}\r\n");
+        for chunks in [
+            vec![whole.as_bytes()],
+            vec![
+                &whole.as_bytes()[..10],
+                &whole.as_bytes()[10..40],
+                &whole.as_bytes()[40..],
+            ],
+            vec![
+                &large.as_bytes()[..100],
+                &large.as_bytes()[100..2000],
+                &large.as_bytes()[2000..],
+            ],
+        ] {
+            let request = chunks.concat();
+            assert_eq!(read_chunks(&chunks, max).await, (true, request));
+        }
+        // CRLFs before the start line, the compact form, and equal duplicates
+        let keepalive = format!("\r\n\r\n{whole}");
+        assert_eq!(
+            read_chunks(&[b"\r\n\r\n", whole.as_bytes()], max).await,
+            (true, keepalive.into_bytes())
+        );
+        let compact = format!("{head}l: 2\r\n\r\nab");
+        assert_eq!(
+            read_chunks(&[compact.as_bytes()], max).await,
+            (true, compact.clone().into_bytes())
+        );
+        let duplicate = format!("{head}Content-Length: 2\r\nl: 2\r\n\r\nab");
+        assert!(read_chunks(&[duplicate.as_bytes()], max).await.0);
+        // Bytes after the request are not part of it
+        let first = with_body("2", "ab");
+        let pipelined = format!("{first}OPTIONS sip:y SIP/2.0\r\n");
+        assert_eq!(
+            read_chunks(&[pipelined.as_bytes()], max).await,
+            (true, first.into_bytes())
+        );
+
+        // The stream ends first: what arrived is kept
+        let partial = with_body("10", "abc");
+        assert_eq!(
+            read_chunks(&[partial.as_bytes()], max).await,
+            (false, partial.clone().into_bytes())
+        );
+        assert_eq!(
+            read_chunks(&[head.as_bytes()], max).await,
+            (false, head.clone().into_bytes())
+        );
+        // A Content-Length that is not a number, or that disagrees
+        for len in [
+            "+2",
+            "-1",
+            "abc",
+            "1 2",
+            "99999999999999999999999",
+            "2\r\nl: 3",
+        ] {
+            let request = with_body(len, "ab");
+            assert!(!read_chunks(&[request.as_bytes()], max).await.0, "{len:?}");
+        }
+        // Over the limit, the body is not waited for, and no more is read
+        // than the limit
+        let request = with_body(&max.to_string(), "");
+        assert!(!read_chunks(&[request.as_bytes()], max).await.0);
+        assert_eq!(
+            read_chunks(&[large.as_bytes()], 1024).await,
+            (false, large.as_bytes()[..1024].to_vec())
+        );
+        let endless = vec![b'a'; 3 * 1024];
+        assert_eq!(
+            read_chunks(&[&endless], 1024).await,
+            (false, vec![b'a'; 1024])
+        );
+
+        // A failed read ends the stream, and what arrived is kept
+        assert_eq!(
+            read_chunks_then(&[partial.as_bytes()], max, true).await,
+            (false, partial.into_bytes())
+        );
+
+        // Each byte is scanned once, however small the reads
+        let bytes = vec![b'a'; max];
+        let reads: Vec<&[u8]> = bytes.chunks(1).collect();
+        let started = std::time::Instant::now();
+        assert_eq!(read_chunks(&reads, max).await, (false, bytes.clone()));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]

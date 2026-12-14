@@ -54,6 +54,9 @@ static void send_packet(sentrypeer_config const *config, int server_sock,
 	sip_message_event_destroy(&event);
 }
 
+// The port the last roundtrip_after() sent from
+static unsigned short roundtrip_port;
+
 // Sends `unanswered` (if not NULL) and then `request` through
 // sip_send_reply() on one loopback socket pair and reads the first reply.
 // A reply to `unanswered` would arrive first.
@@ -81,6 +84,7 @@ static size_t roundtrip_after(char const *unanswered, size_t unanswered_len,
 				     (struct sockaddr *)&client_addr,
 				     &addr_len),
 			 0);
+	roundtrip_port = ntohs(client_addr.sin_port);
 
 	int server_sock = socket(AF_INET, SOCK_DGRAM, 0);
 	assert_true(server_sock >= 0);
@@ -124,6 +128,15 @@ static void assert_reply_contains(char const *request, size_t request_len,
 	assert_non_null(strstr(reply, expected));
 }
 
+// Headers a reply needs, to complete the requests below. Values that are
+// not SIP Vias are echoed as they are.
+#define VIA_V "Via: v\r\n"
+#define FROM_F "From: f\r\n"
+#define TO_T "To: t\r\n"
+#define CALL_ID_C "Call-ID: c\r\n"
+#define CSEQ_1 "CSeq: 1 OPTIONS\r\n"
+#define ALL_BUT_VIA FROM_F TO_T CALL_ID_C CSEQ_1
+
 void test_sip_send_reply_correlates_request_headers(void **state)
 {
 	(void)state; /* unused */
@@ -142,9 +155,10 @@ void test_sip_send_reply_correlates_request_headers(void **state)
 					  sizeof(reply));
 
 	assert_non_null(strstr(reply, "SIP/2.0 200 OK"));
-	assert_non_null(strstr(
-		reply,
-		"Via: SIP/2.0/UDP 0.0.0.0:55123;branch=z9hG4bK-x"));
+	// The sent-by host is not the source address (RFC 3261 §18.2.1)
+	assert_non_null(strstr(reply,
+			       "Via: SIP/2.0/UDP 0.0.0.0:55123"
+			       ";received=127.0.0.1;branch=z9hG4bK-x\r\n"));
 	assert_non_null(
 		strstr(reply, "From: <sip:probe@0.0.0.0>;tag=abc"));
 	assert_non_null(strstr(reply, "Call-ID: call-id-1"));
@@ -176,7 +190,8 @@ static void append_header(char *out, size_t out_size, char const *name,
 // Asserts that `request` gets no reply: the first to arrive is the probe's
 static void assert_no_reply(char const *request, size_t request_len)
 {
-	char const probe[] = "OPTIONS sip:x SIP/2.0\r\nCall-ID: probe\r\n\r\n";
+	char const probe[] = "OPTIONS sip:x SIP/2.0\r\n" VIA_V FROM_F TO_T
+			     "Call-ID: probe\r\n" CSEQ_1 "\r\n";
 	char reply[2048];
 
 	roundtrip_after(request, request_len, probe, sizeof(probe) - 1, reply,
@@ -210,11 +225,12 @@ void test_sip_send_reply_value_limits(void **state)
 
 		for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]);
 		     i++) {
+			// The first value counts, so the rest can follow
 			strcpy(request, "OPTIONS sip:x SIP/2.0\r\n");
 			append_header(request, sizeof(request), fields[i].name,
 				      fields[i].name_len, fill,
 				      fields[i].limit);
-			strcat(request, "\r\n\r\n");
+			strcat(request, "\r\n" VIA_V ALL_BUT_VIA "\r\n");
 			strcpy(expected, "\r\n");
 			append_header(expected, sizeof(expected),
 				      fields[i].name, fields[i].name_len, fill,
@@ -229,7 +245,7 @@ void test_sip_send_reply_value_limits(void **state)
 			append_header(request, sizeof(request), fields[i].name,
 				      fields[i].name_len, fill,
 				      fields[i].limit + 1);
-			strcat(request, "\r\n\r\n");
+			strcat(request, "\r\n" VIA_V ALL_BUT_VIA "\r\n");
 			assert_no_reply(request,
 					terminated_len(request,
 						       sizeof(request)));
@@ -243,7 +259,7 @@ void test_sip_send_reply_value_limits(void **state)
 		strcpy(expected, request + strlen("OPTIONS sip:x SIP/2.0"));
 		append_header(request, sizeof(request), "Via",
 			      sizeof("Via") - 1, fill, 249);
-		strcat(request, "\r\n\r\n");
+		strcat(request, "\r\n" ALL_BUT_VIA "\r\n");
 		append_header(expected, sizeof(expected), "Via",
 			      sizeof("Via") - 1, fill, 249);
 		strcat(expected, "\r\nCall-ID: ");
@@ -258,14 +274,14 @@ void test_sip_send_reply_value_limits(void **state)
 		strcat(request, "\r\n");
 		append_header(request, sizeof(request), "Via",
 			      sizeof("Via") - 1, fill, 250);
-		strcat(request, "\r\n\r\n");
+		strcat(request, "\r\n" ALL_BUT_VIA "\r\n");
 		assert_no_reply(request,
 				terminated_len(request, sizeof(request)));
 
 		strcpy(request, "OPTIONS sip:x SIP/2.0\r\nVia: b\r\n");
 		append_header(request, sizeof(request), "Via",
 			      sizeof("Via") - 1, fill, 256);
-		strcat(request, "\r\n\r\n");
+		strcat(request, "\r\n" ALL_BUT_VIA "\r\n");
 		assert_no_reply(request,
 				terminated_len(request, sizeof(request)));
 	}
@@ -305,16 +321,32 @@ void test_sip_send_reply_largest_reply_fits(void **state)
 	assert_int_equal(len, 1940);
 	assert_null(memchr(reply, '\0', len));
 	assert_string_equal(reply + 1940 - 4, "\r\n\r\n");
+
+	// The same with a top Via that gains received and an rport value
+	char const top_via[] = "SIP/2.0/UDP h;rport;x=";
+	char rport[sizeof(";rport=65535")];
+	memcpy(request + sizeof("OPTIONS sip:x SIP/2.0\r\nVia: ") - 1, top_via,
+	       sizeof(top_via) - 1);
+	len = send_reply_roundtrip(request,
+				   terminated_len(request, sizeof(request)),
+				   reply, sizeof(reply));
+	snprintf(rport, sizeof(rport), ";rport=%u", roundtrip_port);
+	assert_int_equal(len, 1940 + sizeof(";received=127.0.0.1") - 1 +
+				      terminated_len(rport, sizeof(rport)) -
+				      sizeof(";rport") + 1);
+	assert_non_null(strstr(reply, ";received=127.0.0.1"));
+	assert_non_null(strstr(reply, rport));
+	assert_string_equal(reply + len - 4, "\r\n\r\n");
 }
 
 void test_sip_send_reply_to_tag_is_stable_per_request(void **state)
 {
 	(void)state; /* unused */
 
-	char const invite[] = "INVITE sip:x SIP/2.0\r\nTo: t\r\nCall-ID: b\r\n"
-			      "CSeq: 1 INVITE\r\n\r\n";
-	char const other[] = "INVITE sip:x SIP/2.0\r\nTo: t\r\nCall-ID: c\r\n"
-			     "CSeq: 1 INVITE\r\n\r\n";
+	char const invite[] = "INVITE sip:x SIP/2.0\r\n" VIA_V FROM_F
+			      "To: t\r\nCall-ID: b\r\nCSeq: 1 INVITE\r\n\r\n";
+	char const other[] = "INVITE sip:x SIP/2.0\r\n" VIA_V FROM_F
+			     "To: t\r\nCall-ID: c\r\nCSeq: 1 INVITE\r\n\r\n";
 	char first[2048] = { 0 };
 	char again[2048] = { 0 };
 	char different[2048] = { 0 };
@@ -354,12 +386,13 @@ void test_sip_send_reply_to_tag_detection(void **state)
 	};
 
 	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-		char request[128];
+		char request[256];
 		char expected[64];
 
 		int request_len =
 			snprintf(request, sizeof(request),
-				 "OPTIONS sip:x SIP/2.0\r\nTo: %s\r\n\r\n",
+				 "OPTIONS sip:x SIP/2.0\r\n" VIA_V FROM_F
+				 "To: %s\r\n" CALL_ID_C CSEQ_1 "\r\n",
 				 cases[i].to);
 		assert_true(request_len > 0 &&
 			    (size_t)request_len < sizeof(request));
@@ -381,51 +414,62 @@ void test_sip_send_reply_header_edge_cases(void **state)
 	// Leading CRLF
 	assert_reply_contains(
 		LITERAL_REQUEST(
-			"\r\nOPTIONS sip:x SIP/2.0\r\nCall-ID: a\r\n\r\n"),
+			"\r\nOPTIONS sip:x SIP/2.0\r\nCall-ID: a\r\n" VIA_V
+				FROM_F TO_T CSEQ_1 "\r\n"),
 		"Call-ID: a\r\n");
 	// Whitespace around the colon
 	assert_reply_contains(
-		LITERAL_REQUEST(
-			"OPTIONS sip:x SIP/2.0\r\nVia : SIP/2.0/UDP 1.2.3.4:9\r\n\r\n"),
-		"Via: SIP/2.0/UDP 1.2.3.4:9\r\n");
+		LITERAL_REQUEST("OPTIONS sip:x SIP/2.0\r\n"
+				"Via : SIP/2.0/UDP 1.2.3.4:9\r\n" ALL_BUT_VIA
+				"\r\n"),
+		"Via: SIP/2.0/UDP 1.2.3.4:9;received=127.0.0.1\r\n");
 	assert_reply_contains(
 		LITERAL_REQUEST(
-			"OPTIONS sip:x SIP/2.0\r\nCall-ID:\tfoo\r\n\r\n"),
+			"OPTIONS sip:x SIP/2.0\r\nCall-ID:\tfoo\r\n" VIA_V
+				FROM_F TO_T CSEQ_1 "\r\n"),
 		"Call-ID: foo\r\n");
 	// No colon in the request line
 	assert_reply_contains(
-		LITERAL_REQUEST("OPTIONS * SIP/2.0\r\nCall-ID: star\r\n\r\n"),
+		LITERAL_REQUEST(
+			"OPTIONS * SIP/2.0\r\nCall-ID: star\r\n" VIA_V FROM_F
+				TO_T CSEQ_1 "\r\n"),
 		"Call-ID: star\r\n");
 
 	// Every Via is echoed, in order
 	assert_reply_contains(
 		LITERAL_REQUEST(
-			"OPTIONS sip:x SIP/2.0\r\nVia: a\r\nVia: b\r\n\r\n"),
+			"OPTIONS sip:x SIP/2.0\r\nVia: a\r\nVia: b\r\n" ALL_BUT_VIA
+			"\r\n"),
 		"\r\nVia: a\r\nVia: b\r\nCall-ID: ");
 
 	// Compact header names (RFC 3261 §7.3.3)
 	assert_reply_contains(
 		LITERAL_REQUEST(
 			"OPTIONS sip:x SIP/2.0\r\nv: a\r\nVia: b\r\nf: c\r\n"
-			"t: d;tag=e\r\ni: g\r\n\r\n"),
+			"t: d;tag=e\r\ni: g\r\n" CSEQ_1 "\r\n"),
 		"\r\nVia: a\r\nVia: b\r\nCall-ID: g\r\nFrom: c\r\n"
 		"To: d;tag=e\r\n");
 
 	// A header in the body is not echoed
-	char const in_body[] = "OPTIONS sip:x SIP/2.0\r\nVia: v\r\n\r\n"
-			       "Call-ID: body\r\n";
+	char const in_body[] = "OPTIONS sip:x SIP/2.0\r\n" VIA_V ALL_BUT_VIA
+			       "\r\nCall-ID: body\r\n";
 	send_reply_roundtrip(in_body, sizeof(in_body) - 1, reply,
 			     sizeof(reply));
+	assert_non_null(strstr(reply, "Call-ID: c\r\n"));
 	assert_null(strstr(reply, "Call-ID: body"));
 
-	// An empty value falls back to the default
+	// An empty value is skipped
 	assert_reply_contains(
-		LITERAL_REQUEST("OPTIONS sip:x SIP/2.0\r\nCall-ID:\r\n\r\n"),
-		"Call-ID: 1179563087@127.0.0.1\r\n");
+		LITERAL_REQUEST(
+			"OPTIONS sip:x SIP/2.0\r\nCall-ID:\r\n" VIA_V ALL_BUT_VIA
+			"\r\n"),
+		"Call-ID: c\r\n");
 
 	// A stray LF ends the value
-	char const stray_lf[] = "OPTIONS sip:x SIP/2.0\r\n"
-				"Call-ID: x\nContent-Length: 999\r\n\r\n";
+	char const stray_lf[] =
+		"OPTIONS sip:x SIP/2.0\r\n"
+		"Call-ID: x\nContent-Length: 999\r\n" VIA_V FROM_F TO_T CSEQ_1
+		"\r\n";
 	send_reply_roundtrip(stray_lf, sizeof(stray_lf) - 1, reply,
 			     sizeof(reply));
 	assert_non_null(strstr(reply, "Call-ID: x\r\n"));
@@ -437,7 +481,7 @@ void test_sip_send_reply_unfolds_headers(void **state)
 	(void)state; /* unused */
 
 	char const request[] =
-		"OPTIONS sip:x SIP/2.0\r\n"
+		"OPTIONS sip:x SIP/2.0\r\n" VIA_V
 		"Subject: x\r\n To: <sip:fake@example.com>\r\n"
 		"From: <sip:probe@example.com>  \r\n\t;tag=from-tag\r\n"
 		"To: <sip:service@example.com>\r\n ;tag=to-tag\r\n"
@@ -461,7 +505,7 @@ void test_sip_send_reply_unfolds_headers(void **state)
 		"OPTIONS sip:x SIP/2.0\r\n"
 		"From: <sip:a@example.com>\nx\r\n ;tag=bad\r\n"
 		"To: <sip:b@example.com>\r\n ;x=1\ry\r\n ;tag=bad\r\n"
-		"Call-ID: c\r\n\r\n";
+		"Call-ID: c\r\n" VIA_V CSEQ_1 "\r\n";
 
 	send_reply_roundtrip(stray, sizeof(stray) - 1, reply, sizeof(reply));
 
@@ -478,8 +522,9 @@ void test_sip_send_reply_unfolds_headers(void **state)
 	memset(name, 'a', sizeof(name));
 	int folded_len = snprintf(
 		folded, sizeof(folded),
-		"OPTIONS sip:x SIP/2.0\r\nFrom: \"%.227s\"\r\n%s\r\n\r\n", name,
-		addr);
+		"OPTIONS sip:x SIP/2.0\r\nFrom: \"%.227s\"\r\n%s\r\n" VIA_V TO_T
+			CALL_ID_C CSEQ_1 "\r\n",
+		name, addr);
 	assert_true(folded_len > 0 && (size_t)folded_len < sizeof(folded));
 	int len = snprintf(expected, sizeof(expected),
 			   "\r\nFrom: \"%.227s\"%s\r\n", name, addr);
@@ -490,8 +535,9 @@ void test_sip_send_reply_unfolds_headers(void **state)
 	// One byte over means no reply
 	folded_len = snprintf(
 		folded, sizeof(folded),
-		"OPTIONS sip:x SIP/2.0\r\nFrom: \"%.228s\"\r\n%s\r\n\r\n", name,
-		addr);
+		"OPTIONS sip:x SIP/2.0\r\nFrom: \"%.228s\"\r\n%s\r\n" VIA_V TO_T
+			CALL_ID_C CSEQ_1 "\r\n",
+		name, addr);
 	assert_true(folded_len > 0 && (size_t)folded_len < sizeof(folded));
 	assert_no_reply(folded, (size_t)folded_len);
 }
@@ -500,19 +546,128 @@ void test_sip_send_reply_unanswered_packets(void **state)
 {
 	(void)state; /* unused */
 
+	// Each is a whole request but for what keeps it from being answered
 	struct {
 		char const *packet;
 		size_t len;
 	} const unanswered[] = {
 		{ LITERAL_REQUEST("") },
-		{ LITERAL_REQUEST("ACK sip:x SIP/2.0\r\nCall-ID: a\r\n\r\n") },
-		{ LITERAL_REQUEST("SIP/2.0 200 OK\r\nCall-ID: a\r\n\r\n") },
-		{ LITERAL_REQUEST("sip/2.0 200 OK\r\nCall-ID: a\r\n\r\n") },
+		{ LITERAL_REQUEST("\r\n") },
+		{ LITERAL_REQUEST("\r\n\r\n") },
+		// An ACK or a response (RFC 3261 §17.2.1), after any CRs and LFs
+		{ LITERAL_REQUEST("ACK sip:x SIP/2.0\r\n" VIA_V ALL_BUT_VIA
+				  "\r\n") },
+		{ LITERAL_REQUEST("\r\nACK sip:x SIP/2.0\r\n" VIA_V ALL_BUT_VIA
+				  "\r\n") },
+		{ LITERAL_REQUEST("\nACK sip:x SIP/2.0\r\n" VIA_V ALL_BUT_VIA
+				  "\r\n") },
+		{ LITERAL_REQUEST(
+			"\r\r\nACK sip:x SIP/2.0\r\n" VIA_V ALL_BUT_VIA
+			"\r\n") },
+		{ LITERAL_REQUEST("SIP/2.0 200 OK\r\n" VIA_V ALL_BUT_VIA
+				  "\r\n") },
+		{ LITERAL_REQUEST("sip/2.0 200 OK\r\n" VIA_V ALL_BUT_VIA
+				  "\r\n") },
+		// Headers a reply cannot be matched without
+		{ LITERAL_REQUEST("OPTIONS sip:x SIP/2.0\r\n" ALL_BUT_VIA
+				  "\r\n") },
+		{ LITERAL_REQUEST(
+			"OPTIONS sip:x SIP/2.0\r\n" VIA_V TO_T CALL_ID_C CSEQ_1
+			"\r\n") },
+		{ LITERAL_REQUEST("OPTIONS sip:x SIP/2.0\r\n" VIA_V FROM_F
+					  CALL_ID_C CSEQ_1 "\r\n") },
+		{ LITERAL_REQUEST(
+			"OPTIONS sip:x SIP/2.0\r\n" VIA_V FROM_F TO_T CSEQ_1
+			"\r\n") },
+		{ LITERAL_REQUEST(
+			"OPTIONS sip:x SIP/2.0\r\n" VIA_V FROM_F TO_T CALL_ID_C
+			"\r\n") },
+		// Headers not split by CRLF are not found (RFC 3261 §7)
+		{ LITERAL_REQUEST(
+			"OPTIONS sip:x SIP/2.0\nVia: v\nFrom: f\nTo: t\n"
+			"Call-ID: c\nCSeq: 1 OPTIONS\n\n") },
+		{ LITERAL_REQUEST(
+			"OPTIONS sip:x SIP/2.0\rVia: v\rFrom: f\rTo: t\r"
+			"Call-ID: c\rCSeq: 1 OPTIONS\r\r") },
 	};
 
 	for (size_t i = 0; i < sizeof(unanswered) / sizeof(unanswered[0]);
 	     i++) {
 		assert_no_reply(unanswered[i].packet, unanswered[i].len);
+	}
+}
+
+void test_sip_send_reply_via_source(void **state)
+{
+	(void)state; /* unused */
+
+	char reply[2048];
+	char expected[256];
+	struct {
+		char const *via;
+		char const *expected; // PORT is the sender's port
+	} const cases[] = {
+		// The sent-by host is the source, so nothing is added
+		{ "SIP/2.0/UDP 127.0.0.1:5099;branch=z9hG4bK-a",
+		  "SIP/2.0/UDP 127.0.0.1:5099;branch=z9hG4bK-a" },
+		// A domain name or another address gets received (RFC 3261
+		// §18.2.1), right after sent-by
+		{ "SIP/2.0/UDP host.example;branch=z9hG4bK-a",
+		  "SIP/2.0/UDP host.example;received=127.0.0.1;branch=z9hG4bK-a" },
+		{ "SIP / 2.0 / UDP  192.0.2.1:5099 ;branch=z9hG4bK-a",
+		  "SIP / 2.0 / UDP  192.0.2.1:5099;received=127.0.0.1 ;branch=z9hG4bK-a" },
+		{ "SIP/2.0/UDP [2001:db8::1]:5099;branch=z9hG4bK-a",
+		  "SIP/2.0/UDP [2001:db8::1]:5099;received=127.0.0.1;branch=z9hG4bK-a" },
+		// A valueless rport gets the port, and received even for the
+		// same address (RFC 3581 §4). Only the first one.
+		{ "SIP/2.0/UDP 127.0.0.1:5099;rport;branch=z9hG4bK-a",
+		  "SIP/2.0/UDP 127.0.0.1:5099;received=127.0.0.1;rport=PORT;branch=z9hG4bK-a" },
+		{ "SIP/2.0/UDP 192.0.2.1;branch=z9hG4bK-a; RPORT ;rport",
+		  "SIP/2.0/UDP 192.0.2.1;received=127.0.0.1;branch=z9hG4bK-a;rport=PORT;rport" },
+		{ "SIP/2.0/UDP 192.0.2.1;rport=1;branch=z9hG4bK-a",
+		  "SIP/2.0/UDP 192.0.2.1;received=127.0.0.1;rport=1;branch=z9hG4bK-a" },
+		// The request's own received is replaced
+		{ "SIP/2.0/UDP 192.0.2.1;received=192.0.2.9;branch=z9hG4bK-a",
+		  "SIP/2.0/UDP 192.0.2.1;received=127.0.0.1;branch=z9hG4bK-a" },
+		// Only the first via-parm changes, and quoted ; and , are kept
+		{ "SIP/2.0/UDP 192.0.2.1;x=\";,\";rport, SIP/2.0/UDP 192.0.2.2;rport",
+		  "SIP/2.0/UDP 192.0.2.1;received=127.0.0.1;x=\";,\";rport=PORT, SIP/2.0/UDP 192.0.2.2;rport" },
+		// One that does not parse is echoed as it is
+		{ "SIP/2.0/UDP", "SIP/2.0/UDP" },
+		{ "SIP/2.0/UDP ;rport", "SIP/2.0/UDP ;rport" },
+		{ "SIP/2.0/UDP [2001:db8::1;rport",
+		  "SIP/2.0/UDP [2001:db8::1;rport" },
+	};
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		char request[512];
+		int request_len = snprintf(
+			request, sizeof(request),
+			"OPTIONS sip:x SIP/2.0\r\nVia: %s\r\n"
+			"Via: SIP/2.0/UDP 192.0.2.3;rport\r\n" ALL_BUT_VIA
+			"\r\n",
+			cases[i].via);
+		assert_true(request_len > 0 &&
+			    (size_t)request_len < sizeof(request));
+
+		send_reply_roundtrip(request, (size_t)request_len, reply,
+				     sizeof(reply));
+		char const *port = strstr(cases[i].expected, "PORT");
+		int port_at = port != NULL ?
+				      (int)(port - cases[i].expected) :
+				      (int)terminated_len(cases[i].expected,
+							  sizeof(expected));
+		int len = snprintf(expected, sizeof(expected), "\r\nVia: %.*s",
+				   port_at, cases[i].expected);
+		if (port != NULL) {
+			len += snprintf(expected + len,
+					sizeof(expected) - (size_t)len, "%u%s",
+					roundtrip_port,
+					port + sizeof("PORT") - 1);
+		}
+		snprintf(expected + len, sizeof(expected) - (size_t)len,
+			 "\r\nVia: SIP/2.0/UDP 192.0.2.3;rport\r\n");
+		assert_non_null(strstr(reply, expected));
 	}
 }
 
@@ -525,7 +680,8 @@ void test_sip_send_reply_ignores_bytes_after_nul(void **state)
 	// The event's copy ends at this NUL but packet_len is 1100. Run under
 	// ASan or valgrind to catch an over-read.
 	char request[1100] =
-		"OPTIONS sip:x SIP/2.0\r\nCall-ID: has-nul\r\n\r\nA";
+		"OPTIONS sip:x SIP/2.0\r\nCall-ID: has-nul\r\n" VIA_V FROM_F
+			TO_T CSEQ_1 "\r\nA";
 	// Where the initial text's NUL is, found before the rest is filled
 	size_t nul = strnlen(request, sizeof(request));
 	assert_true(nul + 1 < sizeof(request));
@@ -538,9 +694,11 @@ void test_sip_send_reply_ignores_bytes_after_nul(void **state)
 }
 
 // Sends `request` to the daemon over UDP and reads the reply into `reply`.
-// Returns the reply's length, or 0 if none came within 200 ms.
+// Returns the reply's length, or 0 if none came within 200 ms. The port it
+// was sent from goes in `port` if that is not NULL.
 static size_t daemon_udp_roundtrip(char const *request, size_t request_len,
-				   char *reply, size_t reply_len)
+				   char *reply, size_t reply_len,
+				   unsigned short *port)
 {
 	int sock = socket(AF_INET, SOCK_DGRAM, 0);
 	assert_true(sock >= 0);
@@ -548,14 +706,21 @@ static size_t daemon_udp_roundtrip(char const *request, size_t request_len,
 	assert_int_equal(setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout,
 				    sizeof(timeout)),
 			 0);
-	struct sockaddr_in daemon_addr = { 0 };
-	daemon_addr.sin_family = AF_INET;
-	daemon_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	daemon_addr.sin_port = htons(atoi(SIP_DAEMON_PORT));
+	struct sockaddr_in addr = { 0 };
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	socklen_t addr_len = sizeof(addr);
+	assert_int_equal(bind(sock, (struct sockaddr *)&addr, sizeof(addr)), 0);
+	assert_int_equal(getsockname(sock, (struct sockaddr *)&addr, &addr_len),
+			 0);
+	if (port != NULL) {
+		*port = ntohs(addr.sin_port);
+	}
+	addr.sin_port = htons(atoi(SIP_DAEMON_PORT));
 
 	assert_true(sendto(sock, request, request_len, 0,
-			   (struct sockaddr *)&daemon_addr,
-			   sizeof(daemon_addr)) == (ssize_t)request_len);
+			   (struct sockaddr *)&addr,
+			   sizeof(addr)) == (ssize_t)request_len);
 	memset(reply, 0, reply_len);
 	ssize_t received = recv(sock, reply, reply_len - 1, 0);
 	close(sock);
@@ -585,6 +750,70 @@ static void daemon_tcp_send(char const *request, size_t request_len)
 	close(sock);
 }
 
+// The daemon parses requests before answering, so these need real values
+#define DAEMON_FROM_TO                                                         \
+	"From: <sip:a@127.0.0.1>;tag=1\r\nTo: <sip:b@127.0.0.1>\r\n"
+#define DAEMON_PROBE                                                           \
+	"OPTIONS sip:x SIP/2.0\r\n"                                            \
+	"Via: SIP/2.0/UDP 127.0.0.1:5099;branch=z9hG4bK-p\r\n" DAEMON_FROM_TO  \
+	"Call-ID: probe\r\n" CSEQ_1 "\r\n"
+
+// Runs the responsive C daemon, saving to `db_file`, in a child process so
+// that an ASan report ends only the child. Returns once it answers.
+static pid_t start_daemon(char const *db_file)
+{
+	// One left by a failed test would hold the port
+	static pid_t last_daemon = 0;
+	if (last_daemon > 0 && kill(last_daemon, SIGKILL) == 0) {
+		waitpid(last_daemon, NULL, 0);
+	}
+
+	pid_t daemon = fork();
+	assert_true(daemon >= 0);
+	if (daemon == 0) {
+		sentrypeer_config *config = sentrypeer_config_new();
+		config->new_mode = false;
+		config->sip_responsive_mode = true;
+		util_copy_string(config->db_file, db_file, SENTRYPEER_PATH_MAX);
+		sip_daemon_init(config); // Only returns on failure
+		_exit(EXIT_FAILURE);
+	}
+	last_daemon = daemon;
+
+	char reply[2048];
+	size_t received = 0;
+	for (int i = 0; i < 50 && received == 0; i++) {
+		received = daemon_udp_roundtrip(DAEMON_PROBE,
+						sizeof(DAEMON_PROBE) - 1, reply,
+						sizeof(reply), NULL);
+	}
+	assert_true(received > 0);
+	return daemon;
+}
+
+// Stops the daemon, asserting that it was still running
+static void stop_daemon(pid_t daemon)
+{
+	int status = 0;
+	assert_int_equal(kill(daemon, SIGTERM), 0);
+	assert_int_equal(waitpid(daemon, &status, 0), daemon);
+	assert_true(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
+}
+
+// Asserts that the daemon does not answer `request`: the first reply to
+// arrive is the probe's
+static void assert_daemon_no_reply(char const *request, size_t request_len)
+{
+	char reply[2048];
+
+	assert_int_equal(daemon_udp_roundtrip(request, request_len, reply,
+					      sizeof(reply), NULL),
+			 0);
+	assert_true(daemon_udp_roundtrip(DAEMON_PROBE, sizeof(DAEMON_PROBE) - 1,
+					 reply, sizeof(reply), NULL) > 0);
+	assert_non_null(strstr(reply, "Call-ID: probe\r\n"));
+}
+
 void test_sip_daemon_reads_full_buffer(void **state)
 {
 	(void)state; /* unused */
@@ -608,53 +837,98 @@ void test_sip_daemon_reads_full_buffer(void **state)
 	       sizeof(tail) - 1);
 	char reply[2048];
 
-	pid_t daemon = fork();
-	assert_true(daemon >= 0);
-	if (daemon == 0) {
-		sentrypeer_config *config = sentrypeer_config_new();
-		config->new_mode = false;
-		config->sip_responsive_mode = true;
-		util_copy_string(config->db_file, "test_full_buffer.db",
-				 SENTRYPEER_PATH_MAX);
-		sip_daemon_init(config); // Only returns on failure
-		_exit(EXIT_FAILURE);
-	}
-
-	// The daemon answers once it is listening
-	char const probe[] =
-		"OPTIONS sip:x SIP/2.0\r\n"
-		"Via: SIP/2.0/UDP 127.0.0.1:5099;branch=z9hG4bK-p\r\n"
-		"From: <sip:a@127.0.0.1>;tag=1\r\n"
-		"To: <sip:b@127.0.0.1>\r\n"
-		"Call-ID: probe\r\n"
-		"CSeq: 1 OPTIONS\r\n\r\n";
-	size_t received = 0;
-	for (int i = 0; i < 50 && received == 0; i++) {
-		received = daemon_udp_roundtrip(probe, sizeof(probe) - 1, reply,
-						sizeof(reply));
-	}
-	assert_true(received > 0);
-
+	pid_t daemon = start_daemon("test_full_buffer.db");
 	daemon_tcp_send(request, sizeof(request));
-	received = daemon_udp_roundtrip(request, sizeof(request), reply,
-					sizeof(reply));
-	assert_true(received > 0);
+	assert_true(daemon_udp_roundtrip(request, sizeof(request), reply,
+					 sizeof(reply), NULL) > 0);
 	assert_non_null(strstr(reply, "Call-ID: full-buffer\r\n"));
 
 	// The parser is given every byte, so a NUL must not end the copy
 	request[sizeof(head) - 1] = '\0';
 	daemon_tcp_send(request, sizeof(request));
-	daemon_udp_roundtrip(request, sizeof(request), reply, sizeof(reply));
+	daemon_udp_roundtrip(request, sizeof(request), reply, sizeof(reply),
+			     NULL);
 	request[sizeof(head) - 1] = 'a';
 	assert_true(daemon_udp_roundtrip(request, sizeof(request), reply,
-					 sizeof(reply)) > 0);
+					 sizeof(reply), NULL) > 0);
 
 	// An over-read under ASan would have ended the daemon already
-	int status = 0;
-	assert_int_equal(kill(daemon, SIGTERM), 0);
-	assert_int_equal(waitpid(daemon, &status, 0), daemon);
-	assert_true(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
+	stop_daemon(daemon);
 	remove("test_full_buffer.db");
+}
+
+void test_sip_daemon_via_source(void **state)
+{
+	(void)state; /* unused */
+
+	// The advertised address and port differ from the sender's
+	char const request[] =
+		"OPTIONS sip:x SIP/2.0\r\n"
+		"Via: SIP/2.0/UDP 192.0.2.1:5099;rport;branch=z9hG4bK-s\r\n"
+		"Via: SIP/2.0/UDP 192.0.2.2:5070;branch=z9hG4bK-t\r\n" DAEMON_FROM_TO
+		"Call-ID: via-source\r\n" CSEQ_1 "\r\n";
+	char reply[2048];
+	char expected[256];
+	unsigned short port = 0;
+
+	pid_t daemon = start_daemon("test_via_source.db");
+	assert_true(daemon_udp_roundtrip(request, sizeof(request) - 1, reply,
+					 sizeof(reply), &port) > 0);
+	snprintf(expected, sizeof(expected),
+		 "\r\nVia: SIP/2.0/UDP 192.0.2.1:5099;received=127.0.0.1"
+		 ";rport=%u;branch=z9hG4bK-s\r\n"
+		 "Via: SIP/2.0/UDP 192.0.2.2:5070;branch=z9hG4bK-t\r\n",
+		 port);
+	assert_non_null(strstr(reply, expected));
+	stop_daemon(daemon);
+	remove("test_via_source.db");
+}
+
+void test_sip_daemon_unanswered_packets(void **state)
+{
+	(void)state; /* unused */
+
+	// The parser accepts these, but an ACK is never answered, and
+	// headers not split by CRLF cannot be matched
+	char const lf_ack[] =
+		"\nACK sip:x SIP/2.0\r\n"
+		"Via: SIP/2.0/UDP 127.0.0.1:5099;branch=z9hG4bK-a\r\n"
+		"From: <sip:a@127.0.0.1>;tag=1\r\n"
+		"To: <sip:b@127.0.0.1>;tag=2\r\n"
+		"Call-ID: lf-ack\r\nCSeq: 1 ACK\r\n\r\n";
+	char const lf_only[] =
+		"OPTIONS sip:x SIP/2.0\n"
+		"Via: SIP/2.0/UDP 127.0.0.1:5099;branch=z9hG4bK-l\n"
+		"From: <sip:a@127.0.0.1>;tag=1\n"
+		"To: <sip:b@127.0.0.1>\n"
+		"Call-ID: lf-only\nCSeq: 1 OPTIONS\n\n";
+	char const cr_only[] =
+		"OPTIONS sip:x SIP/2.0\r"
+		"Via: SIP/2.0/UDP 127.0.0.1:5099;branch=z9hG4bK-c\r"
+		"From: <sip:a@127.0.0.1>;tag=1\r"
+		"To: <sip:b@127.0.0.1>\r"
+		"Call-ID: cr-only\rCSeq: 1 OPTIONS\r\r";
+
+	pid_t daemon = start_daemon("test_unanswered.db");
+	assert_daemon_no_reply(lf_ack, sizeof(lf_ack) - 1);
+	assert_daemon_no_reply(lf_only, sizeof(lf_only) - 1);
+	assert_daemon_no_reply(cr_only, sizeof(cr_only) - 1);
+	stop_daemon(daemon);
+	remove("test_unanswered.db");
+}
+
+void test_sip_daemon_replies_when_saving_fails(void **state)
+{
+	(void)state; /* unused */
+
+	// The database cannot be opened, so no event is saved. A request that
+	// parses is still answered (start_daemon() waits for that), and one
+	// that does not is not.
+	char const not_sip[] = "NOT A SIP REQUEST\r\n\r\n";
+
+	pid_t daemon = start_daemon("/nonexistent/test_saving_fails.db");
+	assert_daemon_no_reply(not_sip, sizeof(not_sip) - 1);
+	stop_daemon(daemon);
 }
 
 void test_sip_daemon(void **state)
