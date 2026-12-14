@@ -77,6 +77,7 @@ int main(void)
 		cmocka_unit_test(test_ip_address_regex),
 		cmocka_unit_test(test_route_regex_check),
 		cmocka_unit_test(test_sip_message_event),
+		cmocka_unit_test(test_sip_daemon_reads_full_buffer),
 		cmocka_unit_test(test_sip_daemon),
 		cmocka_unit_test(
 			test_sip_send_reply_correlates_request_headers),

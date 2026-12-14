@@ -14,6 +14,7 @@
 #ifndef SENTRYPEER_TEST_SIP_DAEMON_H
 #define SENTRYPEER_TEST_SIP_DAEMON_H 1
 
+void test_sip_daemon_reads_full_buffer(void **state);
 void test_sip_daemon(void **state);
 void test_sip_send_reply_correlates_request_headers(void **state);
 void test_sip_send_reply_value_limits(void **state);

@@ -26,6 +26,8 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include "../../src/sip_daemon.h"
 #include "../../src/sip_message_event.h"
 #include "../../src/conf.h"
@@ -533,6 +535,126 @@ void test_sip_send_reply_ignores_bytes_after_nul(void **state)
 	send_reply_roundtrip(request, sizeof(request), reply, sizeof(reply));
 
 	assert_non_null(strstr(reply, "Call-ID: has-nul"));
+}
+
+// Sends `request` to the daemon over UDP and reads the reply into `reply`.
+// Returns the reply's length, or 0 if none came within 200 ms.
+static size_t daemon_udp_roundtrip(char const *request, size_t request_len,
+				   char *reply, size_t reply_len)
+{
+	int sock = socket(AF_INET, SOCK_DGRAM, 0);
+	assert_true(sock >= 0);
+	struct timeval timeout = { .tv_usec = 200000 };
+	assert_int_equal(setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+				    sizeof(timeout)),
+			 0);
+	struct sockaddr_in daemon_addr = { 0 };
+	daemon_addr.sin_family = AF_INET;
+	daemon_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	daemon_addr.sin_port = htons(atoi(SIP_DAEMON_PORT));
+
+	assert_true(sendto(sock, request, request_len, 0,
+			   (struct sockaddr *)&daemon_addr,
+			   sizeof(daemon_addr)) == (ssize_t)request_len);
+	memset(reply, 0, reply_len);
+	ssize_t received = recv(sock, reply, reply_len - 1, 0);
+	close(sock);
+	return received > 0 ? (size_t)received : 0;
+}
+
+// Sends `request` to the daemon over TCP and waits until it closes the
+// connection, which it does once it has read the request and our EOF
+static void daemon_tcp_send(char const *request, size_t request_len)
+{
+	int sock = socket(AF_INET, SOCK_STREAM, 0);
+	assert_true(sock >= 0);
+	struct sockaddr_in daemon_addr = { 0 };
+	daemon_addr.sin_family = AF_INET;
+	daemon_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	daemon_addr.sin_port = htons(atoi(SIP_DAEMON_PORT));
+
+	assert_int_equal(connect(sock, (struct sockaddr *)&daemon_addr,
+				 sizeof(daemon_addr)),
+			 0);
+	assert_true(send(sock, request, request_len, 0) ==
+		    (ssize_t)request_len);
+	assert_int_equal(shutdown(sock, SHUT_WR), 0);
+	char discard[64];
+	while (recv(sock, discard, sizeof(discard), 0) > 0) {
+	}
+	close(sock);
+}
+
+void test_sip_daemon_reads_full_buffer(void **state)
+{
+	(void)state; /* unused */
+
+	// A request that fills the C daemon's 1024 byte receive buffer, so it
+	// has no NUL. Run under ASan to catch an over-read.
+	char request[1024];
+	char const head[] =
+		"OPTIONS sip:x SIP/2.0\r\n"
+		"Via: SIP/2.0/UDP 127.0.0.1:5099;branch=z9hG4bK-f\r\n"
+		"From: <sip:a@127.0.0.1>;tag=1\r\n"
+		"To: <sip:b@127.0.0.1>\r\n"
+		"Call-ID: full-buffer\r\n"
+		"CSeq: 1 OPTIONS\r\n"
+		"X-Pad: ";
+	char const tail[] = "\r\n\r\n";
+	memcpy(request, head, sizeof(head) - 1);
+	memset(request + sizeof(head) - 1, 'a',
+	       sizeof(request) - (sizeof(head) - 1) - (sizeof(tail) - 1));
+	memcpy(request + sizeof(request) - (sizeof(tail) - 1), tail,
+	       sizeof(tail) - 1);
+	char reply[2048];
+
+	pid_t daemon = fork();
+	assert_true(daemon >= 0);
+	if (daemon == 0) {
+		sentrypeer_config *config = sentrypeer_config_new();
+		config->new_mode = false;
+		config->sip_responsive_mode = true;
+		util_copy_string(config->db_file, "test_full_buffer.db",
+				 SENTRYPEER_PATH_MAX);
+		sip_daemon_init(config); // Only returns on failure
+		_exit(EXIT_FAILURE);
+	}
+
+	// The daemon answers once it is listening
+	char const probe[] =
+		"OPTIONS sip:x SIP/2.0\r\n"
+		"Via: SIP/2.0/UDP 127.0.0.1:5099;branch=z9hG4bK-p\r\n"
+		"From: <sip:a@127.0.0.1>;tag=1\r\n"
+		"To: <sip:b@127.0.0.1>\r\n"
+		"Call-ID: probe\r\n"
+		"CSeq: 1 OPTIONS\r\n\r\n";
+	size_t received = 0;
+	for (int i = 0; i < 50 && received == 0; i++) {
+		received = daemon_udp_roundtrip(probe, sizeof(probe) - 1, reply,
+						sizeof(reply));
+	}
+	assert_true(received > 0);
+
+	daemon_tcp_send(request, sizeof(request));
+	received = daemon_udp_roundtrip(request, sizeof(request), reply,
+					sizeof(reply));
+	assert_true(received > 0);
+	assert_non_null(strstr(reply, "Call-ID: full-buffer\r\n"));
+
+	// The parser is given every byte, so a NUL must not end the copy
+	request[sizeof(head) - 1] = '\0';
+	daemon_tcp_send(request, sizeof(request));
+	daemon_udp_roundtrip(request, sizeof(request), reply, sizeof(reply));
+	request[sizeof(head) - 1] = 'a';
+	assert_true(daemon_udp_roundtrip(request, sizeof(request), reply,
+					 sizeof(reply)) > 0);
+
+	// An over-read under ASan would have ended the daemon already
+	int status = 0;
+	assert_int_equal(kill(daemon, SIGTERM), 0);
+	assert_int_equal(waitpid(daemon, &status, 0), daemon);
+	assert_true(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
+	remove("test_full_buffer.db");
 }
 
 void test_sip_daemon(void **state)

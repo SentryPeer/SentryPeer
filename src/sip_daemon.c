@@ -529,6 +529,17 @@ int sip_send_reply(sentrypeer_config const *config,
  * TODO: Implement proper logging? What do we need to log?
  */
 
+// Copies a received packet with any NUL bytes in it, as the parser is given
+// its full length, and NUL terminates the copy
+static char *sip_copy_packet(char const *buf, ssize_t len)
+{
+	char *packet = malloc((size_t)len + 1);
+	assert(packet);
+	memcpy(packet, buf, (size_t)len);
+	packet[len] = '\0';
+	return packet;
+}
+
 int sip_daemon_init(sentrypeer_config *config)
 {
 	if (config->debug_mode || config->verbose_mode) {
@@ -815,20 +826,22 @@ int sip_daemon_init(sentrypeer_config *config)
 					socklen_t tcp_client_len = sizeof(i);
 
 					const char transport_type[] = "TCP";
-					sip_message_event *sip_event = sip_message_event_new(
+					char *packet =
+						sip_copy_packet(read_packet_buf,
+								bytes_received);
+					sip_message_event *sip_event =
+						sip_message_event_new(
+							packet, bytes_received,
+							i,
+							util_duplicate_string(
+								transport_type),
+							(struct sockaddr *)&i,
+							util_duplicate_string(
+								tcp_client_ip_address_buffer),
 
-						util_duplicate_string(
-							read_packet_buf),
-						bytes_received, i,
-						util_duplicate_string(
-							transport_type),
-						(struct sockaddr *)&i,
-						util_duplicate_string(
-							tcp_client_ip_address_buffer),
+							tcp_client_len,
 
-						tcp_client_len,
-
-						dest_ip_address_buffer);
+							dest_ip_address_buffer);
 					assert(sip_event);
 					if (sip_log_event(config, sip_event) !=
 					    EXIT_SUCCESS) {
@@ -878,12 +891,15 @@ int sip_daemon_init(sentrypeer_config *config)
 					int bytes_received = recvmsg(
 						socket_listen_udp, &msg_hdr, 0);
 
-					if (bytes_received < 1) {
-						if (config->debug_mode ||
-						    config->verbose_mode) {
-							fprintf(stderr,
-								"Empty UDP packet received.\n");
-						}
+					if (bytes_received < 0) {
+						perror("UDP recvmsg() failed.");
+						continue;
+					}
+					if (bytes_received == 0 &&
+					    (config->debug_mode ||
+					     config->verbose_mode)) {
+						fprintf(stderr,
+							"Empty UDP packet received.\n");
 					}
 
 					// TODO: Clean up
@@ -994,10 +1010,11 @@ int sip_daemon_init(sentrypeer_config *config)
 					}
 					const char transport_type[] = "UDP";
 
+					char *packet =
+						sip_copy_packet(read_packet_buf,
+								bytes_received);
 					sip_message_event *sip_event = sip_message_event_new(
-						util_duplicate_string(
-							read_packet_buf),
-						bytes_received,
+						packet, bytes_received,
 						socket_listen_udp,
 						util_duplicate_string(
 							transport_type),
