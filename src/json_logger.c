@@ -17,6 +17,7 @@
 
 #include "json_logger.h"
 #include "config.h"
+#include "utils.h"
 #include "http_common.h"
 #include <assert.h>
 #include <curl/curl.h>
@@ -243,6 +244,14 @@ static int get_and_set_oauth2_bearer_token(sentrypeer_config *config,
 char *bad_actor_to_json(const sentrypeer_config *config,
 			const bad_actor *bad_actor_to_convert)
 {
+	// These come from the packet, which JSON can only hold as valid UTF-8.
+	// A copy that could not be allocated is NULL, which json_pack() rejects.
+	char *called_number =
+		util_utf8_lossy(bad_actor_to_convert->called_number);
+	char *method = util_utf8_lossy(bad_actor_to_convert->method);
+	char *user_agent = util_utf8_lossy(bad_actor_to_convert->user_agent);
+	char *sip_message = util_utf8_lossy(bad_actor_to_convert->sip_message);
+
 	json_error_t error;
 	json_t *json_bad_actor =
 		json_pack(BAD_ACTOR_JSON_FMT, "app_name", PACKAGE_NAME,
@@ -274,23 +283,13 @@ char *bad_actor_to_json(const sentrypeer_config *config,
 			  bad_actor_to_convert->destination_ip ?
 				  bad_actor_to_convert->destination_ip :
 				  "",
-			  "called_number",
-			  bad_actor_to_convert->called_number ?
-				  bad_actor_to_convert->called_number :
-				  "",
-			  "sip_method",
-			  bad_actor_to_convert->method ?
-				  bad_actor_to_convert->method :
-				  "",
-			  "sip_user_agent",
-			  bad_actor_to_convert->user_agent ?
-				  bad_actor_to_convert->user_agent :
-				  "",
-			  "sip_message",
-			  bad_actor_to_convert->sip_message ?
-				  bad_actor_to_convert->sip_message :
-				  "",
-			  &error);
+			  "called_number", called_number, "sip_method", method,
+			  "sip_user_agent", user_agent, "sip_message",
+			  sip_message, &error);
+	free(called_number);
+	free(method);
+	free(user_agent);
+	free(sip_message);
 	if (!json_bad_actor) {
 		fprintf(stderr, "Error creating json log object: %s\n",
 			error.text);

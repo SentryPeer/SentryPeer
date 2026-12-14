@@ -77,6 +77,9 @@ int main(void)
 		cmocka_unit_test_setup_teardown(test_http_api_get,
 						test_setup_sqlite_db,
 						test_teardown_sqlite_db),
+		cmocka_unit_test_setup_teardown(
+			test_http_api_numbers_invalid_utf8,
+			test_setup_sqlite_db, test_teardown_sqlite_db),
 		cmocka_unit_test(test_http_route_check),
 		cmocka_unit_test(test_ip_address_regex),
 		cmocka_unit_test(test_route_regex_check),
@@ -102,6 +105,7 @@ int main(void)
 		cmocka_unit_test_setup_teardown(test_json_logger,
 						test_setup_sqlite_db,
 						test_teardown_sqlite_db),
+		cmocka_unit_test(test_bad_actor_to_json_invalid_utf8),
 #if HAVE_RUST != 0
 		cmocka_unit_test(test_sentrypeer_rust),
 #endif

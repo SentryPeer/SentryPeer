@@ -119,4 +119,29 @@ void test_utils(void **state)
 						  sizeof(sanitise_buf_packet)));
 	assert_string_equal(sanitise_buf_packet,
 			    "line1\r\nline2.[2J\tinjection");
+
+	// Invalid UTF-8 is replaced as Rust's from_utf8_lossy() does
+	char const *lossy[][2] = {
+		{ "plain", "plain" },
+		{ "caf\xC3\xA9 \xF0\x9F\x98\x80",
+		  "caf\xC3\xA9 \xF0\x9F\x98\x80" },
+		{ "a\xFF!", "a\xEF\xBF\xBD!" },
+		// Cut short: one replacement for the valid prefix
+		{ "\xF0\x90\x80", "\xEF\xBF\xBD" },
+		// Overlong, a surrogate, and over U+10FFFF: one per byte
+		{ "\xE0\x80", "\xEF\xBF\xBD\xEF\xBF\xBD" },
+		{ "\xED\xA0\x80", "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD" },
+		{ "\xF4\x90\x80\x80",
+		  "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD" },
+	};
+	for (size_t i = 0; i < sizeof(lossy) / sizeof(lossy[0]); i++) {
+		char *copy = util_utf8_lossy(lossy[i][0]);
+		assert_non_null(copy);
+		assert_string_equal(copy, lossy[i][1]);
+		free(copy);
+	}
+	char *empty = util_utf8_lossy(NULL);
+	assert_non_null(empty);
+	assert_string_equal(empty, "");
+	free(empty);
 }

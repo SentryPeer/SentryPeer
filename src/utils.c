@@ -24,6 +24,7 @@
 #include <jansson.h>
 #include <stdbool.h>
 #include <ctype.h>
+#include <stdint.h>
 
 char *event_timestamp(char *timestamp_str)
 {
@@ -211,4 +212,61 @@ char *util_sanitise_buf_for_log(char *dest, const char *src, size_t src_len,
 	dest[i] = '\0';
 
 	return dest;
+}
+
+char *util_utf8_lossy(const char *src)
+{
+	const unsigned char *p = (const unsigned char *)(src ? src : "");
+	size_t len = strlen((const char *)p);
+	// Each replacement is 3 bytes, for at least one byte replaced
+	if (len > (SIZE_MAX - 1) / 3) {
+		return NULL;
+	}
+	char *out = malloc(len * 3 + 1);
+	if (out == NULL) {
+		return NULL;
+	}
+
+	size_t used = 0;
+	for (size_t i = 0; i < len;) {
+		// Sequence length from the lead byte, and the range of the
+		// second byte that excludes overlong forms, surrogates and
+		// code points over U+10FFFF (RFC 3629)
+		unsigned char c = p[i];
+		size_t want = 0;
+		unsigned char lo = 0x80;
+		unsigned char hi = 0xBF;
+		if (c < 0x80) {
+			want = 1;
+		} else if (c >= 0xC2 && c <= 0xDF) {
+			want = 2;
+		} else if (c >= 0xE0 && c <= 0xEF) {
+			want = 3;
+			lo = c == 0xE0 ? 0xA0 : lo;
+			hi = c == 0xED ? 0x9F : hi;
+		} else if (c >= 0xF0 && c <= 0xF4) {
+			want = 4;
+			lo = c == 0xF0 ? 0x90 : lo;
+			hi = c == 0xF4 ? 0x8F : hi;
+		}
+
+		// The valid prefix is replaced as one
+		size_t n = want > 0 ? 1 : 0;
+		while (n < want && p[i + n] >= (n == 1 ? lo : 0x80) &&
+		       p[i + n] <= (n == 1 ? hi : 0xBF)) {
+			n++;
+		}
+		if (n > 0 && n == want) {
+			memcpy(out + used, p + i, n);
+			used += n;
+			i += n;
+		} else {
+			memcpy(out + used, "\xEF\xBF\xBD", 3);
+			used += 3;
+			i += n > 0 ? n : 1;
+		}
+	}
+	out[used] = '\0';
+
+	return out;
 }

@@ -15,5 +15,6 @@
 #define SENTRYPEER_TEST_JSON_LOGGER 1
 
 void test_json_logger(void **state);
+void test_bad_actor_to_json_invalid_utf8(void **state);
 
 #endif //SENTRYPEER_TEST_JSON_LOGGER_H

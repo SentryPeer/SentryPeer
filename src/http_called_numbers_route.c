@@ -14,6 +14,7 @@
 #include <microhttpd.h>
 #include <jansson.h>
 #include "config.h"
+#include "utils.h"
 
 #include "http_common.h"
 #include "bad_actor.h"
@@ -45,18 +46,22 @@ int called_numbers_route(struct MHD_Connection *connection,
 					phone_numbers[row_num]->called_number);
 			}
 
-			json_error_t error;
-			if (json_array_append_new(
-				    json_arr,
-				    json_pack("{s:s,s:s,s:s}", "called_number",
-
-					      phone_numbers[row_num]
-						      ->called_number,
-					      "seen_last",
-					      phone_numbers[row_num]->seen_last,
-					      "seen_count",
-					      phone_numbers[row_num]->seen_count,
-					      &error)) != EXIT_SUCCESS) {
+			// Saved as sent, but JSON needs valid UTF-8
+			char *called_number = util_utf8_lossy(
+				phone_numbers[row_num]->called_number);
+			json_error_t error = { 0 };
+			int appended = json_array_append_new(
+				json_arr,
+				json_pack_ex(
+					&error, 0, "{s:s,s:s,s:s}",
+					"called_number",
+					called_number ? called_number : "",
+					"seen_last",
+					phone_numbers[row_num]->seen_last,
+					"seen_count",
+					phone_numbers[row_num]->seen_count));
+			free(called_number);
+			if (appended != EXIT_SUCCESS) {
 				fprintf(stderr,
 					"Failed to append called_number to json array\n");
 				fprintf(stderr, "Error: %s\n", error.text);
