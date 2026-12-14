@@ -30,6 +30,7 @@
 #include "test_http_route_check.h"
 #include "test_ip_address_regex.h"
 #include "test_sip_message_event.h"
+#include "test_shutdown.h"
 #include "test_sip_daemon.h"
 
 #if HAVE_RUST != 0
@@ -89,8 +90,13 @@ int main(void)
 		cmocka_unit_test(test_sip_daemon_unanswered_packets),
 		cmocka_unit_test(test_sip_daemon_replies_when_saving_fails),
 		cmocka_unit_test(test_sip_daemon),
-		cmocka_unit_test(test_sip_daemon_shutdown_waits_for_saving),
-		cmocka_unit_test(test_sip_daemon_shutdown_exits_after_grace),
+		cmocka_unit_test(test_sip_daemon_stop_twice),
+		cmocka_unit_test(test_shutdown_completes),
+		cmocka_unit_test(test_shutdown_deadline_stderr),
+		cmocka_unit_test(test_shutdown_deadline_http),
+		cmocka_unit_test(test_shutdown_deadline_sip),
+		cmocka_unit_test(test_shutdown_dht_completes),
+		cmocka_unit_test(test_shutdown_deadline_dht),
 		cmocka_unit_test(
 			test_sip_send_reply_correlates_request_headers),
 		cmocka_unit_test(test_sip_send_reply_value_limits),

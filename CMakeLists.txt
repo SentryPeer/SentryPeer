@@ -44,6 +44,7 @@ endif ()
 
 set(SENTRYPEER_LIB_SRCS
         ${CMAKE_SOURCE_DIR}/src/signal_handler.c
+        ${CMAKE_SOURCE_DIR}/src/shutdown.c
         ${CMAKE_SOURCE_DIR}/src/conf.c
         ${CMAKE_SOURCE_DIR}/src/http_common.c
         ${CMAKE_SOURCE_DIR}/src/http_daemon.c

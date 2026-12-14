@@ -19,7 +19,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::os::raw::c_char;
-use std::sync::{Arc, LazyLock, mpsc};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, WriteHalf};
 use tokio::net::TcpListener;
@@ -541,34 +541,20 @@ fn setup_tls_acceptor(
 /// What shutdown_sip() needs to stop the server started by run_sip_server()
 struct SipServer {
     shutdown: oneshot::Sender<String>,
-    /// Disconnected once nothing on the server's runtime can run
-    stopped: mpsc::Receiver<()>,
     thread: std::thread::JoinHandle<()>,
 }
 
-/// How long shutdown waits for SIP work in progress, such as saving an event
-/// or POSTing it to a WebHook, before ending the process
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
-
 /// Runs `serve` on `rt`, then stops `rt`: that ends the listeners and waits
 /// for saves already started. A queued save either runs first or never does.
-fn run_until_stopped(
-    rt: tokio::runtime::Runtime,
-    stopped: mpsc::Sender<()>,
-    serve: impl Future<Output = ()>,
-) {
-    // Declared first so it is dropped after `rt`, even on a panic
-    let _stopped = stopped;
-    let rt = rt;
+fn run_until_stopped(rt: tokio::runtime::Runtime, serve: impl Future<Output = ()>) {
     rt.block_on(serve);
     drop(rt);
 }
 
 impl SipServer {
-    /// Stops the server, waiting up to `grace` for SIP work in progress. If
-    /// any is still running then, the process exits instead of returning, as
-    /// the caller goes on to free the C config and DHT that work uses.
-    fn stop(self, grace: Duration) -> i32 {
+    /// Stops the server once no SIP work still uses the C config or DHT,
+    /// however long that takes: sentrypeer_shutdown() bounds the whole stop.
+    fn stop(self) -> i32 {
         // The runtime has already stopped if sending fails
         if self
             .shutdown
@@ -577,35 +563,11 @@ impl SipServer {
         {
             eprintln!("Failed to send message to tokio runtime to shutdown");
         }
-        if matches!(
-            self.stopped.recv_timeout(grace),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ) {
-            exit_now();
-        }
         if self.thread.join().is_err() {
             eprintln!("The SIP server thread panicked");
             return libc::EXIT_FAILURE;
         }
         libc::EXIT_SUCCESS
-    }
-}
-
-/// Ends the process without running exit handlers or returning to code that
-/// frees what SIP work still uses. Events still being saved are lost.
-fn exit_now() -> ! {
-    let msg = b"SIP work still running after the shutdown grace period, exiting now\n";
-    let mut stderr = libc::pollfd {
-        fd: libc::STDERR_FILENO,
-        events: libc::POLLOUT,
-        revents: 0,
-    };
-    unsafe {
-        // Skip the message rather than wait on a full stderr pipe
-        if libc::poll(&mut stderr, 1, 0) == 1 {
-            libc::write(libc::STDERR_FILENO, msg.as_ptr().cast(), msg.len());
-        }
-        libc::_exit(libc::EXIT_FAILURE)
     }
 }
 
@@ -634,7 +596,6 @@ pub(crate) extern "C" fn run_sip_server(sentrypeer_c_config: *mut sentrypeer_con
     };
     // Create a oneshot channel to send a message to tokio runtime to shutdown
     let (tx, rx) = oneshot::channel::<String>();
-    let (stopped_tx, stopped) = mpsc::channel();
 
     let sentrypeer_config = SentryPeerConfig {
         p: sentrypeer_c_config,
@@ -647,7 +608,7 @@ pub(crate) extern "C" fn run_sip_server(sentrypeer_c_config: *mut sentrypeer_con
     let verbose_mode = (unsafe { *sentrypeer_config.p }).verbose_mode;
 
     let thread = match thread_builder.spawn(move || {
-        run_until_stopped(rt, stopped_tx, async move {
+        run_until_stopped(rt, async move {
             let config = load_all_configs(sentrypeer_config);
 
             // TCP
@@ -845,7 +806,6 @@ pub(crate) extern "C" fn run_sip_server(sentrypeer_c_config: *mut sentrypeer_con
     unsafe {
         (*sentrypeer_c_config).sip_channel = Box::into_raw(Box::new(SipServer {
             shutdown: tx,
-            stopped,
             thread,
         })) as *mut libc::c_void;
     }
@@ -856,11 +816,8 @@ pub(crate) extern "C" fn run_sip_server(sentrypeer_c_config: *mut sentrypeer_con
 /// # Safety
 ///
 /// Shutdown the tokio runtime. `sentrypeer_c_config` must be the config given
-/// to run_sip_server(), and not be stopped from two threads at once.
-///
-/// Waits up to `SHUTDOWN_GRACE` for SIP work in progress, then ends the
-/// process if any is left, so the caller can free the config and DHT once
-/// this returns.
+/// to run_sip_server(), and not be stopped from two threads at once. The C
+/// config and DHT can be freed once this returns.
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn shutdown_sip(sentrypeer_c_config: *const sentrypeer_config) -> i32 {
     if sentrypeer_c_config.is_null() {
@@ -879,7 +836,7 @@ pub(crate) unsafe extern "C" fn shutdown_sip(sentrypeer_c_config: *const sentryp
             return libc::EXIT_FAILURE;
         }
 
-        Box::from_raw(sip_channel.cast::<SipServer>()).stop(SHUTDOWN_GRACE)
+        Box::from_raw(sip_channel.cast::<SipServer>()).stop()
     }
 }
 
@@ -1089,6 +1046,7 @@ mod tests {
     use std::net::Ipv4Addr;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
     use std::task::{Context, Poll};
     use tokio::io::ReadBuf;
 
@@ -1606,13 +1564,8 @@ mod tests {
         serve: impl FnOnce(oneshot::Receiver<String>) -> F + Send + 'static,
     ) -> SipServer {
         let (shutdown, rx) = oneshot::channel();
-        let (stopped_tx, stopped) = mpsc::channel();
-        let thread = std::thread::spawn(move || run_until_stopped(rt, stopped_tx, serve(rx)));
-        SipServer {
-            shutdown,
-            stopped,
-            thread,
-        }
+        let thread = std::thread::spawn(move || run_until_stopped(rt, serve(rx)));
+        SipServer { shutdown, thread }
     }
 
     /// Sends when dropped
@@ -1668,7 +1621,7 @@ mod tests {
         let stopper = std::thread::spawn({
             let freed = freed.clone();
             move || {
-                let stopped = server.stop(Duration::from_secs(60));
+                let stopped = server.stop();
                 freed.store(true, Ordering::SeqCst);
                 let _ = status_tx.send(stopped);
             }
@@ -1693,81 +1646,11 @@ mod tests {
         assert!(!queued_saw_freed.load(Ordering::SeqCst));
     }
 
-    const STOP_PAST_GRACE_CHILD: &str = "SENTRYPEER_TEST_STOP_PAST_GRACE_CHILD";
-
-    /// Run in a child process by test_stop_exits_after_grace()
-    fn stop_with_save_held() {
-        let rt = one_blocking_thread_runtime();
-        let handle = rt.handle().clone();
-        let (started_tx, started_rx) = mpsc::channel();
-        let (_release, release_rx) = mpsc::channel::<()>();
-        handle.spawn_blocking(move || {
-            let _ = started_tx.send(());
-            let _ = release_rx.recv();
-            println!("RUNNING SAVE DONE");
-        });
-        let _ = started_rx.recv();
-        handle.spawn_blocking(|| println!("QUEUED SAVE RAN"));
-
-        let server = start_test_server(rt, |rx| async move {
-            let _ = rx.await;
-        });
-        server.stop(Duration::from_millis(200));
-        println!("CLEANUP");
-    }
-
-    #[test]
-    fn test_stop_exits_after_grace() {
-        if std::env::var_os(STOP_PAST_GRACE_CHILD).is_some() {
-            stop_with_save_held();
-            return;
-        }
-
-        let exe = std::env::current_exe().unwrap_or_else(|err| panic!("No test binary: {err}"));
-        let child = std::process::Command::new(exe)
-            .args([
-                "sip::tests::test_stop_exits_after_grace",
-                "--exact",
-                "--nocapture",
-            ])
-            .env(STOP_PAST_GRACE_CHILD, "1")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap_or_else(|err| panic!("Failed to start child: {err}"));
-        let pid = child.id();
-        let (output_tx, output) = mpsc::channel();
-        std::thread::spawn(move || output_tx.send(child.wait_with_output()));
-        let output = match output.recv_timeout(Duration::from_secs(30)) {
-            Ok(Ok(output)) => output,
-            Ok(Err(err)) => panic!("Failed to wait for child: {err}"),
-            Err(_) => {
-                if let Ok(pid) = libc::pid_t::try_from(pid) {
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
-                }
-                panic!("The child did not exit after the grace period");
-            }
-        };
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(
-            output.status.code(),
-            Some(libc::EXIT_FAILURE),
-            "{stdout}{stderr}"
-        );
-        assert!(stderr.contains("after the shutdown grace period"));
-        // It exited without returning to clean up, and the held and queued
-        // saves never finished
-        assert!(!stdout.contains("CLEANUP"));
-        assert!(!stdout.contains("SAVE"));
-    }
-
     #[test]
     fn test_stop_after_server_ended() {
         // As when a listener fails to bind
         let server = start_test_server(one_blocking_thread_runtime(), |_rx| async {});
-        assert_eq!(server.stop(Duration::from_secs(60)), libc::EXIT_SUCCESS);
+        assert_eq!(server.stop(), libc::EXIT_SUCCESS);
     }
 
     #[test]
@@ -1775,7 +1658,7 @@ mod tests {
         let server = start_test_server(one_blocking_thread_runtime(), |_rx| async {
             panic!("Test panic in the SIP server");
         });
-        assert_eq!(server.stop(Duration::from_secs(60)), libc::EXIT_FAILURE);
+        assert_eq!(server.stop(), libc::EXIT_FAILURE);
     }
 
     #[test]

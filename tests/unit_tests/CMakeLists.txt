@@ -9,6 +9,7 @@ if (UNIT_TESTING)
 
     add_executable(${TEST_RUNNER_NAME}
             ${CMAKE_SOURCE_DIR}/src/sip_message_event.c
+            ${CMAKE_SOURCE_DIR}/src/shutdown.c
             ${CMAKE_SOURCE_DIR}/src/sip_daemon.c
             ${CMAKE_SOURCE_DIR}/src/http_common.c
             ${CMAKE_SOURCE_DIR}/src/http_daemon.c
@@ -37,6 +38,7 @@ if (UNIT_TESTING)
             ${CMAKE_SOURCE_DIR}/tests/unit_tests/test_ip_address_regex.c
             ${CMAKE_SOURCE_DIR}/tests/unit_tests/test_sip_message_event.c
             ${CMAKE_SOURCE_DIR}/tests/unit_tests/test_sip_daemon.c
+            ${CMAKE_SOURCE_DIR}/tests/unit_tests/test_shutdown.c
             ${CMAKE_SOURCE_DIR}/tests/unit_tests/test_sentrypeer_rust.c
             ${CMAKE_SOURCE_DIR}/tests/unit_tests/test_peer_to_peer_dht.c
             ${CMAKE_SOURCE_DIR}/tests/unit_tests/runner.c
