@@ -32,6 +32,17 @@ static void *shutdown_watchdog(void *deadline)
 	_exit(EXIT_FAILURE);
 }
 
+// A stop that fails hasn't shown that what it started is done with the
+// config, so end the process rather than free it
+static void stopped_or_exit(int stopped, char const *what)
+{
+	if (stopped != EXIT_SUCCESS) {
+		fprintf(stderr, "Issue cleanly stopping %s, exiting now.\n",
+			what);
+		_exit(EXIT_FAILURE);
+	}
+}
+
 // Stops what main() started, then frees `config`. If that, or anything
 // after it before the process ends, takes longer than `deadline` seconds,
 // the process exits at once with status 1 and events still being saved are
@@ -55,19 +66,19 @@ void sentrypeer_shutdown(sentrypeer_config **config_ptr, unsigned int deadline)
 	}
 
 	// Each stop returns once nothing it started can use `config`
-	if (config->api_mode && (http_daemon_stop(config) != EXIT_SUCCESS)) {
-		fprintf(stderr, "Issue cleanly stopping http_daemon.\n");
+	if (config->api_mode) {
+		stopped_or_exit(http_daemon_stop(config), "http_daemon");
 	}
 
-	if (config->sip_mode && sip_daemon_stop(config) != EXIT_SUCCESS) {
-		fprintf(stderr, "Issue cleanly stopping sip_daemon.\n");
+	if (config->sip_mode) {
+		stopped_or_exit(sip_daemon_stop(config), "sip_daemon");
 	}
 
 #if HAVE_OPENDHT_C != 0
 	// dht_runner_delete() joins the thread that runs the DHT callbacks
-	if (config->p2p_dht_mode &&
-	    peer_to_peer_dht_stop(config) != EXIT_SUCCESS) {
-		fprintf(stderr, "Issue cleanly stopping peer_to_peer_dht.\n");
+	if (config->p2p_dht_mode) {
+		stopped_or_exit(peer_to_peer_dht_stop(config),
+				"peer_to_peer_dht");
 	}
 #endif // HAVE_OPENDHT_C
 

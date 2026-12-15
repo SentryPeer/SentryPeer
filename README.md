@@ -453,7 +453,7 @@ Here's a screenshot of the database opened using [sqlitebrowser](https://sqliteb
 
 #### Stopping SentryPeer
 
-On `SIGINT` or `SIGTERM`, SentryPeer stops the API, the SIP server and the DHT, waiting for events still being saved, such as a WebHook POST. It has 10 seconds for all of that. If it isn't done by then, it exits at once with status 1 and no message, and events still being saved are lost. A service manager may end it sooner: the Docker image uses `STOPSIGNAL SIGKILL`, and systemd sends `SIGKILL` after `TimeoutStopSec`.
+On `SIGINT` or `SIGTERM`, SentryPeer stops the API, the SIP server and the DHT, waiting for events still being saved, such as a WebHook POST. It has 10 seconds for all of that. If it isn't done by then, or one of them fails to stop, it exits at once with status 1, and events still being saved are lost. Running out of time gives no message. A service manager may end it sooner: the Docker image uses `STOPSIGNAL SIGKILL`, and systemd sends `SIGKILL` after `TimeoutStopSec`.
 
 ### WebHook
 

@@ -5,6 +5,7 @@
 #define SENTRYPEER_TEST_SHUTDOWN_H 1
 
 void test_sip_daemon_stop_twice(void **state);
+void test_shutdown_exits_when_a_stop_fails(void **state);
 void test_shutdown_completes(void **state);
 void test_shutdown_deadline_stderr(void **state);
 void test_shutdown_deadline_http(void **state);

@@ -91,6 +91,7 @@ int main(void)
 		cmocka_unit_test(test_sip_daemon_replies_when_saving_fails),
 		cmocka_unit_test(test_sip_daemon),
 		cmocka_unit_test(test_sip_daemon_stop_twice),
+		cmocka_unit_test(test_shutdown_exits_when_a_stop_fails),
 		cmocka_unit_test(test_shutdown_completes),
 		cmocka_unit_test(test_shutdown_deadline_stderr),
 		cmocka_unit_test(test_shutdown_deadline_http),

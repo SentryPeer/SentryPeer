@@ -315,6 +315,30 @@ void test_sip_daemon_stop_twice(void **state)
 #endif
 }
 
+#if HAVE_RUST != 0
+static void stop_with_sip_stop_failing(void)
+{
+	sentrypeer_config *config = sentrypeer_config_new();
+	// No server was started, so stopping it fails
+	config->new_mode = true;
+	child_shutdown(&config, SHUTDOWN_DEADLINE);
+}
+#endif // HAVE_RUST
+
+void test_shutdown_exits_when_a_stop_fails(void **state)
+{
+	(void)state; /* unused */
+
+#if HAVE_RUST != 0
+	// Exits at once, not at the deadline nor after freeing the config
+	double seconds = 0;
+	int status = run_in_child(stop_with_sip_stop_failing, &seconds);
+	assert_true(WIFEXITED(status));
+	assert_int_equal(WEXITSTATUS(status), EXIT_FAILURE);
+	assert_true(seconds < SHUTDOWN_DEADLINE - 5);
+#endif
+}
+
 void test_shutdown_completes(void **state)
 {
 	(void)state; /* unused */
