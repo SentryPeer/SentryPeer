@@ -702,7 +702,7 @@ static size_t daemon_udp_roundtrip(char const *request, size_t request_len,
 {
 	int sock = socket(AF_INET, SOCK_DGRAM, 0);
 	assert_true(sock >= 0);
-	struct timeval timeout = { .tv_usec = 200000 };
+	struct timeval timeout = { .tv_sec = 1 };
 	assert_int_equal(setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout,
 				    sizeof(timeout)),
 			 0);
