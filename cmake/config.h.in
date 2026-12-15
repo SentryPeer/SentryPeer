@@ -17,6 +17,9 @@
 #define PACKAGE_VERSION "@PACKAGE_VERSION@"
 #define REVISION "@REVISION@"
 
+#cmakedefine HAVE_IP_PKTINFO 1
+#cmakedefine HAVE_IP_RECVDSTADDR 1
+
 // Set this via CMake just like autotools does for our config.h
 // We parse this in our build.rs
 #define HAVE_OPENDHT_C @HAVE_OPENDHT_C@

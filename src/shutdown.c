@@ -24,6 +24,8 @@
 // Ends the process once `deadline` seconds have passed. This writes nothing,
 // so a blocked stderr can't stop it, and _exit() never returns to code that
 // frees what other threads still use.
+// pthread_create requires a void * callback argument.
+// cppcheck-suppress constParameterCallback
 static void *shutdown_watchdog(void *deadline)
 {
 	struct timespec left = { .tv_sec = (time_t)(uintptr_t)deadline };

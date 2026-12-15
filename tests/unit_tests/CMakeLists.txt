@@ -39,7 +39,6 @@ if (UNIT_TESTING)
             ${CMAKE_SOURCE_DIR}/tests/unit_tests/test_sip_message_event.c
             ${CMAKE_SOURCE_DIR}/tests/unit_tests/test_sip_daemon.c
             ${CMAKE_SOURCE_DIR}/tests/unit_tests/test_shutdown.c
-            ${CMAKE_SOURCE_DIR}/tests/unit_tests/test_sentrypeer_rust.c
             ${CMAKE_SOURCE_DIR}/tests/unit_tests/test_peer_to_peer_dht.c
             ${CMAKE_SOURCE_DIR}/tests/unit_tests/runner.c
     )
@@ -73,21 +72,24 @@ if (UNIT_TESTING)
     endif ()
 
     if (NOT DISABLE_RUST)
+        target_sources(${TEST_RUNNER_NAME} PRIVATE ${CMAKE_SOURCE_DIR}/tests/unit_tests/test_sentrypeer_rust.c)
         target_link_libraries(${TEST_RUNNER_NAME} sentrypeer_rust)
     endif ()
     target_link_libraries(${TEST_RUNNER_NAME} cmocka::cmocka)
 
     enable_testing()
     add_test(NAME ${TEST_RUNNER_NAME} COMMAND ${TEST_RUNNER_NAME})
-    add_test(
-            NAME sentrypeer_rust
-            COMMAND cargo test --manifest-path ${CMAKE_SOURCE_DIR}/sentrypeer_rust/Cargo.toml -- --nocapture
-    )
-    set_tests_properties(
-            sentrypeer_rust
-            PROPERTIES
-            ENVIRONMENT "LD_LIBRARY_PATH=${TEST_LD_LIBRARY_PATH};LIBRARY_PATH=${TEST_LIBRARY_PATH};SENTRYPEER_BIN=${CMAKE_BINARY_DIR}/sentrypeer;PATH=${CMAKE_BINARY_DIR}:$ENV{PATH}"
-    )
+    if (NOT DISABLE_RUST)
+        add_test(
+                NAME sentrypeer_rust
+                COMMAND cargo test --manifest-path ${CMAKE_SOURCE_DIR}/sentrypeer_rust/Cargo.toml -- --nocapture
+        )
+        set_tests_properties(
+                sentrypeer_rust
+                PROPERTIES
+                ENVIRONMENT "LD_LIBRARY_PATH=${TEST_LD_LIBRARY_PATH};LIBRARY_PATH=${TEST_LIBRARY_PATH};SENTRYPEER_BIN=${CMAKE_BINARY_DIR}/sentrypeer;PATH=${CMAKE_BINARY_DIR}:$ENV{PATH}"
+        )
+    endif ()
 
 endif ()
 

@@ -269,6 +269,8 @@ void test_bad_actors(void **state)
 
 // Counts failed parses of a valid request. No cmocka asserts off the main
 // thread.
+// pthread_create requires a void * callback argument.
+// cppcheck-suppress constParameterCallback
 static void *parse_repeatedly(void *arg)
 {
 	sentrypeer_config const *config = arg;

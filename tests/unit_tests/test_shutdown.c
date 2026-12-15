@@ -83,15 +83,19 @@ static int run_in_child(void (*child)(void), double *seconds)
 	}
 
 	close(stopping[1]);
-	char c;
-	ssize_t began = read(stopping[0], &c, 1);
+	struct pollfd began = { .fd = stopping[0], .events = POLLIN };
+	int ready;
+	do {
+		ready = poll(&began, 1, -1);
+	} while (ready < 0 && errno == EINTR);
 	struct timespec start, end;
 	clock_gettime(CLOCK_MONOTONIC, &start);
 	int status = 0;
 	assert_int_equal(waitpid(pid, &status, 0), pid);
 	clock_gettime(CLOCK_MONOTONIC, &end);
 	close(stopping[0]);
-	assert_int_equal(began, 1);
+	assert_int_equal(ready, 1);
+	assert_true(began.revents & POLLIN);
 
 	*seconds = (double)(end.tv_sec - start.tv_sec) +
 		   (double)(end.tv_nsec - start.tv_nsec) / 1e9;
@@ -169,7 +173,8 @@ static void stop_with_http_blocked(void)
 		_exit(2);
 	}
 	// Nothing tells when the handler is blocked, so give it time to start
-	usleep(300000);
+	struct timespec delay = { .tv_nsec = 300000000 };
+	nanosleep(&delay, NULL);
 	child_shutdown(&config, TEST_DEADLINE);
 }
 
@@ -206,7 +211,8 @@ static int connect_when_listening(void)
 			return sock;
 		}
 		close(sock);
-		usleep(50000);
+		struct timespec delay = { .tv_nsec = 50000000 };
+		nanosleep(&delay, NULL);
 	}
 	return -1;
 }
