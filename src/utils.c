@@ -217,7 +217,8 @@ char *util_sanitise_buf_for_log(char *dest, const char *src, size_t src_len,
 char *util_utf8_lossy(const char *src)
 {
 	const unsigned char *p = (const unsigned char *)(src ? src : "");
-	size_t len = strlen((const char *)p);
+	// The API requires a NUL-terminated string (or substitutes "" for NULL).
+	size_t len = strlen((const char *)p); /* Flawfinder: ignore */
 	// Each replacement is 3 bytes, for at least one byte replaced
 	if (len > (SIZE_MAX - 1) / 3) {
 		return NULL;
