@@ -1568,12 +1568,16 @@ mod tests {
         SipServer { shutdown, thread }
     }
 
-    /// Sends when dropped
-    struct DropSignal(mpsc::Sender<()>);
+    /// Closes the listener before signalling that it has stopped.
+    struct DropSignal {
+        packets: tokio::sync::mpsc::UnboundedReceiver<()>,
+        stopped: mpsc::Sender<()>,
+    }
 
     impl Drop for DropSignal {
         fn drop(&mut self) {
-            let _ = self.0.send(());
+            self.packets.close();
+            let _ = self.stopped.send(());
         }
     }
 
@@ -1607,13 +1611,14 @@ mod tests {
             }
         });
 
-        let (packets, mut packets_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (packets, packets_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let (listener_gone_tx, listener_gone) = mpsc::channel();
         let server = start_test_server(rt, move |rx| async move {
-            tokio::spawn(async move {
-                let _gone = DropSignal(listener_gone_tx);
-                while packets_rx.recv().await.is_some() {}
-            });
+            let mut listener = DropSignal {
+                packets: packets_rx,
+                stopped: listener_gone_tx,
+            };
+            tokio::spawn(async move { while listener.packets.recv().await.is_some() {} });
             let _ = rx.await;
         });
 
@@ -1628,7 +1633,7 @@ mod tests {
         });
 
         // Shutdown ends the listener, so no new work is taken
-        let _ = listener_gone.recv();
+        assert!(listener_gone.recv().is_ok());
         assert!(packets.send(()).is_err());
         // but returns only once the running save finishes
         assert!(matches!(
