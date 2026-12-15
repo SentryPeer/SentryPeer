@@ -35,6 +35,8 @@ sentrypeer_SOURCES= \
     src/sentrypeer.h \
     src/signal_handler.c \
     src/signal_handler.h \
+    src/shutdown.c \
+    src/shutdown.h \
     src/conf.c \
     src/conf.h \
     src/http_common.c \
@@ -79,6 +81,8 @@ if !DISABLE_OPENDHT
 endif
 
 unit_test_SOURCES = \
+    src/shutdown.c \
+    src/shutdown.h \
     src/sip_message_event.c \
     src/sip_message_event.h \
     src/sip_daemon.c \
@@ -131,6 +135,8 @@ unit_test_SOURCES = \
     tests/unit_tests/test_sip_message_event.h \
     tests/unit_tests/test_sip_daemon.c \
     tests/unit_tests/test_sip_daemon.h \
+    tests/unit_tests/test_shutdown.c \
+    tests/unit_tests/test_shutdown.h \
     tests/unit_tests/127.0.0.1.pem \
     tests/unit_tests/127.0.0.1-key.pem
 

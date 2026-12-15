@@ -19,7 +19,10 @@
 #include <stdint.h>
 #include <cmocka.h>
 
+#include <string.h>
+
 #include "../../src/json_logger.h"
+#include "../../src/utils.h"
 #include "test_bad_actor.h"
 
 #if HAVE_RUST != 0
@@ -82,4 +85,26 @@ void test_json_logger(void **state)
 	}
 
 	assert_int_equal(remove(config->json_log_file), EXIT_SUCCESS);
+}
+
+void test_bad_actor_to_json_invalid_utf8(void **state)
+{
+	(void)state; /* unused */
+
+	sentrypeer_config *config = sentrypeer_config_new();
+	assert_non_null(config);
+	bad_actor *bad_actor_event = test_bad_actor_event_new();
+	assert_non_null(bad_actor_event);
+	free(bad_actor_event->user_agent);
+	bad_actor_event->user_agent = util_duplicate_string("agent\xFE");
+
+	// The DHT and the C JSON log both send this
+	char *json_string = bad_actor_to_json(config, bad_actor_event);
+	assert_non_null(json_string);
+	assert_non_null(strstr(json_string,
+			       "\"sip_user_agent\":\"agent\xEF\xBF\xBD\""));
+
+	free(json_string);
+	bad_actor_destroy(&bad_actor_event);
+	sentrypeer_config_destroy(&config);
 }

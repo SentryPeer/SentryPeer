@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changes
+- SIP replies echo request headers and suppress replies to ACKs and SIP responses. `Server` is now `FPBX-17.0.32(22.6.0)`. Requests missing correlation headers or exceeding reply limits are ignored. Folded headers are joined with one space before the limits are checked. [#487](https://github.com/SentryPeer/SentryPeer/pull/487)
+- Shutdown has 10 seconds to stop the API, SIP server and DHT. After that, SentryPeer exits with status 1, losing events still being saved. [#487](https://github.com/SentryPeer/SentryPeer/pull/487)
+
 ## [v5.0.0] - 2026-10-15
 
 ### Changes

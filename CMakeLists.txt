@@ -21,6 +21,10 @@ set(CMAKE_C_STANDARD 23)
 include(CMakePackageConfigHelpers)
 include(CMakeDependentOption)
 include(FindPkgConfig)
+include(CheckSymbolExists)
+
+check_symbol_exists(IP_PKTINFO "netdb.h" HAVE_IP_PKTINFO)
+check_symbol_exists(IP_RECVDSTADDR "netinet/in.h" HAVE_IP_RECVDSTADDR)
 
 option(UNIT_TESTING "Enable unit testing" OFF)
 option(DISABLE_OPENDHT "Disable OpenDHT support" OFF)
@@ -28,11 +32,13 @@ option(DISABLE_RUST "Disable Rust parts" OFF)
 option(RUST_DEBUG_RELEASE "Rust debug or release" OFF)
 
 if (DISABLE_OPENDHT)
+    set(HAVE_OPENDHT_C 0)
     add_definitions(-DHAVE_OPENDHT_C=0)
     message(STATUS "OpenDHT support disabled")
 endif ()
 
 if (DISABLE_RUST)
+    set(HAVE_RUST 0)
     add_definitions(-DHAVE_RUST=0)
     message(STATUS "Rust support disabled")
 endif ()
@@ -44,6 +50,7 @@ endif ()
 
 set(SENTRYPEER_LIB_SRCS
         ${CMAKE_SOURCE_DIR}/src/signal_handler.c
+        ${CMAKE_SOURCE_DIR}/src/shutdown.c
         ${CMAKE_SOURCE_DIR}/src/conf.c
         ${CMAKE_SOURCE_DIR}/src/http_common.c
         ${CMAKE_SOURCE_DIR}/src/http_daemon.c

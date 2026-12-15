@@ -21,6 +21,7 @@ int test_teardown_sqlite_db(void **state);
 
 void test_open_select_close_sqlite_db(void **state);
 void test_db_insert_bad_actor(void **state);
+void test_db_insert_bad_actor_concurrently(void **state);
 void test_db_select_bad_actor(void **state);
 void test_db_select_bad_actors(void **state);
 

@@ -18,6 +18,7 @@
 
 void test_bad_actor(void **state);
 void test_bad_actors(void **state);
+void test_sip_message_parser_concurrently(void **state);
 bad_actor *test_bad_actor_event_new(void);
 
 #endif //SENTRYPEER_TEST_BAD_ACTOR_H

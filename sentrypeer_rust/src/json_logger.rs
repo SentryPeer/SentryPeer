@@ -12,6 +12,7 @@
 */
 use crate::cli;
 use libc::c_char;
+use std::borrow::Cow;
 use std::ffi::{CStr, CString};
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
@@ -27,6 +28,16 @@ fn c_char_ptr_to_str<'a>(ptr: *const c_char) -> &'a str {
         ""
     } else {
         unsafe { CStr::from_ptr(ptr) }.to_str().unwrap_or("")
+    }
+}
+
+/// Text for a JSON field. Invalid UTF-8 becomes U+FFFD, so the rest of the
+/// text stays readable.
+fn c_char_ptr_to_json_text<'a>(ptr: *const c_char) -> Cow<'a, str> {
+    if ptr.is_null() {
+        Cow::Borrowed("")
+    } else {
+        unsafe { CStr::from_ptr(ptr) }.to_string_lossy()
     }
 }
 
@@ -59,17 +70,17 @@ pub(crate) unsafe extern "C" fn bad_actor_to_json_rs(
     let json = serde_json::json!({
         "app_name": cli::cstr_to_string(PACKAGE_NAME),
         "app_version": cli::cstr_to_string(PACKAGE_VERSION),
-        "event_timestamp": c_char_ptr_to_str(unsafe { (*bad_actor_event).event_timestamp }),
-        "event_uuid": c_char_ptr_to_str(unsafe { (*bad_actor_event).event_uuid }),
-        "created_by_node_id": c_char_ptr_to_str(unsafe { (*bad_actor_event).created_by_node_id }),
-        "collected_method": c_char_ptr_to_str(unsafe { (*bad_actor_event).collected_method }),
-        "transport_type": c_char_ptr_to_str(unsafe { (*bad_actor_event).transport_type }),
-        "source_ip": c_char_ptr_to_str(unsafe { (*bad_actor_event).source_ip }),
-        "destination_ip": c_char_ptr_to_str(unsafe { (*bad_actor_event).destination_ip }),
-        "called_number": c_char_ptr_to_str(unsafe { (*bad_actor_event).called_number }),
-        "sip_method": c_char_ptr_to_str(unsafe { (*bad_actor_event).method }),
-        "sip_user_agent": c_char_ptr_to_str(unsafe { (*bad_actor_event).user_agent }),
-        "sip_message": c_char_ptr_to_str(unsafe { (*bad_actor_event).sip_message }),
+        "event_timestamp": c_char_ptr_to_json_text(unsafe { (*bad_actor_event).event_timestamp }),
+        "event_uuid": c_char_ptr_to_json_text(unsafe { (*bad_actor_event).event_uuid }),
+        "created_by_node_id": c_char_ptr_to_json_text(unsafe { (*bad_actor_event).created_by_node_id }),
+        "collected_method": c_char_ptr_to_json_text(unsafe { (*bad_actor_event).collected_method }),
+        "transport_type": c_char_ptr_to_json_text(unsafe { (*bad_actor_event).transport_type }),
+        "source_ip": c_char_ptr_to_json_text(unsafe { (*bad_actor_event).source_ip }),
+        "destination_ip": c_char_ptr_to_json_text(unsafe { (*bad_actor_event).destination_ip }),
+        "called_number": c_char_ptr_to_json_text(unsafe { (*bad_actor_event).called_number }),
+        "sip_method": c_char_ptr_to_json_text(unsafe { (*bad_actor_event).method }),
+        "sip_user_agent": c_char_ptr_to_json_text(unsafe { (*bad_actor_event).user_agent }),
+        "sip_message": c_char_ptr_to_json_text(unsafe { (*bad_actor_event).sip_message }),
     });
 
     if debug_mode || verbose_mode {
@@ -434,6 +445,37 @@ mod tests {
             let final_json: Value = serde_json::from_str(bad_actor_json_str)?;
             dbg!(&final_json["app_name"]);
             assert_eq!(final_json["app_name"], "sentrypeer");
+            assert_eq!(final_json["sip_message"], "SIP Message");
+
+            bad_actor_destroy(Box::into_raw(Box::new(bad_actor_event)));
+            free_json_rs(bad_actor_json);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_bad_actor_to_json_rs_keeps_text_around_invalid_utf8()
+    -> Result<(), Box<dyn std::error::Error>> {
+        unsafe {
+            let sentrypeer_c_config = sentrypeer_config_new();
+            let bad_actor_event = bad_actor_new(
+                util_duplicate_string(CString::new(b"OPTIONS \xff sip:x".to_vec())?.as_ptr()),
+                util_duplicate_string(CString::new("127.0.0.1")?.as_ptr()),
+                util_duplicate_string(CString::new("127.0.0.1")?.as_ptr()),
+                util_duplicate_string(CString::new("441234512346")?.as_ptr()),
+                util_duplicate_string(CString::new("OPTIONS")?.as_ptr()),
+                util_duplicate_string(CString::new("UDP")?.as_ptr()),
+                util_duplicate_string(CString::new(b"agent\xfe".to_vec())?.as_ptr()),
+                util_duplicate_string(CString::new("responsive")?.as_ptr()),
+                util_duplicate_string(
+                    CString::new("460f30e4-ce1d-4d53-9004-dd40a1c4abc9")?.as_ptr(),
+                ),
+            );
+
+            let bad_actor_json = bad_actor_to_json_rs(sentrypeer_c_config, bad_actor_event);
+            let final_json: Value = serde_json::from_str(CStr::from_ptr(bad_actor_json).to_str()?)?;
+            assert_eq!(final_json["sip_message"], "OPTIONS \u{fffd} sip:x");
+            assert_eq!(final_json["sip_user_agent"], "agent\u{fffd}");
 
             bad_actor_destroy(Box::into_raw(Box::new(bad_actor_event)));
             free_json_rs(bad_actor_json);

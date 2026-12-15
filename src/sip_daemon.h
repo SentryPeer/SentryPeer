@@ -27,6 +27,10 @@
 #define GETSOCKETERRNO() (errno)
 #define SIP_DAEMON_PORT "5060"
 
+// sip_log_event() returns EXIT_SUCCESS, EXIT_FAILURE if the packet could
+// not be parsed, or this if it was parsed but not saved
+#define SIP_LOG_EVENT_NOT_SAVED 2
+
 int sip_log_event(sentrypeer_config *config,
 		  sip_message_event const *sip_event);
 int sip_send_reply(sentrypeer_config const *config,

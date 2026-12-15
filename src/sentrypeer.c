@@ -22,6 +22,7 @@
 #include "config.h"
 
 #include "signal_handler.h"
+#include "shutdown.h"
 #include "conf.h"
 #include "sip_daemon.h"
 #include "http_daemon.h"
@@ -138,35 +139,7 @@ int main(int argc, char **argv)
 		sleep(1);
 	}
 
-	if (config->debug_mode || config->verbose_mode) {
-		fprintf(stderr, "Stopping %s...\n", PACKAGE_NAME);
-		if (config->syslog_mode) {
-			syslog(LOG_ERR, "Stopping %s...\n", PACKAGE_NAME);
-		}
-	}
-
-	if (config->api_mode && (http_daemon_stop(config) != EXIT_SUCCESS)) {
-		fprintf(stderr, "Issue cleanly stopping http_daemon.\n");
-	}
-
-	if (sip_daemon_stop(config) != EXIT_SUCCESS) {
-		fprintf(stderr, "Issue cleanly stopping sip_daemon.\n");
-	}
-
-#if HAVE_OPENDHT_C != 0
-	if (config->p2p_dht_mode &&
-	    peer_to_peer_dht_stop(config) != EXIT_SUCCESS) {
-		fprintf(stderr, "Issue cleanly stopping peer_to_peer_dht.\n");
-	}
-#endif // HAVE_OPENDHT_C
-
-	if (config->debug_mode || config->verbose_mode) {
-		fprintf(stderr, "Stopped %s\n", PACKAGE_NAME);
-		if (config->syslog_mode) {
-			syslog(LOG_ERR, "Stopped %s\n", PACKAGE_NAME);
-		}
-	}
-	sentrypeer_config_destroy(&config);
+	sentrypeer_shutdown(&config, SHUTDOWN_DEADLINE);
 
 	return EXIT_SUCCESS;
 }

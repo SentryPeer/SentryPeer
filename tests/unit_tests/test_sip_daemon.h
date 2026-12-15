@@ -14,6 +14,20 @@
 #ifndef SENTRYPEER_TEST_SIP_DAEMON_H
 #define SENTRYPEER_TEST_SIP_DAEMON_H 1
 
+void test_sip_daemon_reads_full_buffer(void **state);
+void test_sip_daemon_via_source(void **state);
+void test_sip_daemon_unanswered_packets(void **state);
+void test_sip_daemon_replies_when_saving_fails(void **state);
 void test_sip_daemon(void **state);
+void test_sip_send_reply_correlates_request_headers(void **state);
+void test_sip_send_reply_value_limits(void **state);
+void test_sip_send_reply_largest_reply_fits(void **state);
+void test_sip_send_reply_to_tag_is_stable_per_request(void **state);
+void test_sip_send_reply_to_tag_detection(void **state);
+void test_sip_send_reply_header_edge_cases(void **state);
+void test_sip_send_reply_unfolds_headers(void **state);
+void test_sip_send_reply_unanswered_packets(void **state);
+void test_sip_send_reply_via_source(void **state);
+void test_sip_send_reply_ignores_bytes_after_nul(void **state);
 
 #endif //SENTRYPEER_TEST_SIP_DAEMON_H

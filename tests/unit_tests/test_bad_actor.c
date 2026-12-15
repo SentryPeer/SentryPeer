@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <pthread.h>
 
 #include "test_bad_actor.h"
 #include "test_database.h"
@@ -261,4 +262,63 @@ void test_bad_actors(void **state)
 
 	sentrypeer_config_destroy(&config);
 	assert_null(config);
+}
+
+#define PARSE_THREADS 8
+#define PARSES_PER_THREAD 200
+
+// Counts failed parses of a valid request. No cmocka asserts off the main
+// thread.
+// pthread_create requires a void * callback argument.
+// cppcheck-suppress constParameterCallback
+static void *parse_repeatedly(void *arg)
+{
+	sentrypeer_config const *config = arg;
+	char const request[] =
+		"OPTIONS sip:100@127.0.0.1 SIP/2.0\r\n"
+		"Via: SIP/2.0/UDP 127.0.0.1:5099;branch=z9hG4bK-c\r\n"
+		"From: <sip:a@127.0.0.1>;tag=1\r\n"
+		"To: <sip:100@127.0.0.1>\r\n"
+		"Call-ID: concurrent\r\n"
+		"CSeq: 1 OPTIONS\r\n\r\n";
+	uintptr_t failures = 0;
+
+	for (int i = 0; i < PARSES_PER_THREAD; i++) {
+		bad_actor *event =
+			bad_actor_new(0, util_duplicate_string("127.0.0.1"),
+				      util_duplicate_string("127.0.0.1"), 0, 0,
+				      util_duplicate_string("UDP"), 0,
+				      util_duplicate_string("passive"),
+				      config->node_id);
+		if (sip_message_parser(request, sizeof(request) - 1, event,
+				       config) != EXIT_SUCCESS) {
+			failures++;
+		}
+		bad_actor_destroy(&event);
+	}
+	return (void *)failures;
+}
+
+void test_sip_message_parser_concurrently(void **state)
+{
+	(void)state; /* unused */
+
+	sentrypeer_config *config = sentrypeer_config_new();
+	assert_non_null(config);
+	pthread_t threads[PARSE_THREADS];
+	uintptr_t failures = 0;
+
+	for (size_t i = 0; i < PARSE_THREADS; i++) {
+		assert_int_equal(pthread_create(&threads[i], NULL,
+						parse_repeatedly, config),
+				 0);
+	}
+	for (size_t i = 0; i < PARSE_THREADS; i++) {
+		void *result = NULL;
+		assert_int_equal(pthread_join(threads[i], &result), 0);
+		failures += (uintptr_t)result;
+	}
+	assert_int_equal(failures, 0);
+
+	sentrypeer_config_destroy(&config);
 }

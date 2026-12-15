@@ -22,6 +22,9 @@
 #include "../../src/http_routes.h"
 #include "../../src/http_daemon.h"
 #include "../../src/regex_match.h"
+#include "../../src/database.h"
+#include "../../src/utils.h"
+#include "test_bad_actor.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <curl/curl.h>
@@ -144,4 +147,27 @@ void test_route_regex_check(void **state)
 	free(matched_string);
 	matched_string = 0;
 	free(matched_string);
+}
+
+// cppcheck-suppress constParameter
+void test_http_api_numbers_invalid_utf8(void **state)
+{
+	sentrypeer_config *config = *state;
+	assert_non_null(config);
+
+	// Saved as sent, and listed by /numbers as it starts with +
+	bad_actor *bad_actor_event = test_bad_actor_event_new();
+	assert_non_null(bad_actor_event);
+	free(bad_actor_event->called_number);
+	bad_actor_event->called_number = util_duplicate_string("+44\xFF"
+							       "1");
+	assert_int_equal(db_insert_bad_actor(bad_actor_event, config),
+			 EXIT_SUCCESS);
+	bad_actor_destroy(&bad_actor_event);
+
+	assert_int_equal(curl_global_init(CURL_GLOBAL_ALL), CURLE_OK);
+	assert_int_equal(http_daemon_init(config), EXIT_SUCCESS);
+	assert_int_equal(curl_get_url("http://127.0.0.1:8082/numbers"), 200);
+	assert_int_equal(http_daemon_stop(config), EXIT_SUCCESS);
+	curl_global_cleanup();
 }

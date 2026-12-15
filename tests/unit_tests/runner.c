@@ -30,6 +30,7 @@
 #include "test_http_route_check.h"
 #include "test_ip_address_regex.h"
 #include "test_sip_message_event.h"
+#include "test_shutdown.h"
 #include "test_sip_daemon.h"
 
 #if HAVE_RUST != 0
@@ -58,12 +59,16 @@ int main(void)
 		cmocka_unit_test(test_utils),
 		cmocka_unit_test(test_bad_actor),
 		cmocka_unit_test(test_bad_actors),
+		cmocka_unit_test(test_sip_message_parser_concurrently),
 		cmocka_unit_test_setup_teardown(
 			test_open_select_close_sqlite_db, test_setup_sqlite_db,
 			test_teardown_sqlite_db),
 		cmocka_unit_test_setup_teardown(test_db_insert_bad_actor,
 						test_setup_sqlite_db,
 						test_teardown_sqlite_db),
+		cmocka_unit_test_setup_teardown(
+			test_db_insert_bad_actor_concurrently,
+			test_setup_sqlite_db, test_teardown_sqlite_db),
 		cmocka_unit_test_setup_teardown(test_db_select_bad_actor,
 						test_setup_sqlite_db,
 						test_teardown_sqlite_db),
@@ -73,14 +78,42 @@ int main(void)
 		cmocka_unit_test_setup_teardown(test_http_api_get,
 						test_setup_sqlite_db,
 						test_teardown_sqlite_db),
+		cmocka_unit_test_setup_teardown(
+			test_http_api_numbers_invalid_utf8,
+			test_setup_sqlite_db, test_teardown_sqlite_db),
 		cmocka_unit_test(test_http_route_check),
 		cmocka_unit_test(test_ip_address_regex),
 		cmocka_unit_test(test_route_regex_check),
 		cmocka_unit_test(test_sip_message_event),
+		cmocka_unit_test(test_sip_daemon_reads_full_buffer),
+		cmocka_unit_test(test_sip_daemon_via_source),
+		cmocka_unit_test(test_sip_daemon_unanswered_packets),
+		cmocka_unit_test(test_sip_daemon_replies_when_saving_fails),
 		cmocka_unit_test(test_sip_daemon),
+		cmocka_unit_test(test_sip_daemon_stop_twice),
+		cmocka_unit_test(test_shutdown_exits_when_a_stop_fails),
+		cmocka_unit_test(test_shutdown_completes),
+		cmocka_unit_test(test_shutdown_deadline_stderr),
+		cmocka_unit_test(test_shutdown_deadline_http),
+		cmocka_unit_test(test_shutdown_deadline_sip),
+		cmocka_unit_test(test_shutdown_dht_completes),
+		cmocka_unit_test(test_shutdown_deadline_dht),
+		cmocka_unit_test(
+			test_sip_send_reply_correlates_request_headers),
+		cmocka_unit_test(test_sip_send_reply_value_limits),
+		cmocka_unit_test(test_sip_send_reply_largest_reply_fits),
+		cmocka_unit_test(
+			test_sip_send_reply_to_tag_is_stable_per_request),
+		cmocka_unit_test(test_sip_send_reply_to_tag_detection),
+		cmocka_unit_test(test_sip_send_reply_header_edge_cases),
+		cmocka_unit_test(test_sip_send_reply_unfolds_headers),
+		cmocka_unit_test(test_sip_send_reply_unanswered_packets),
+		cmocka_unit_test(test_sip_send_reply_via_source),
+		cmocka_unit_test(test_sip_send_reply_ignores_bytes_after_nul),
 		cmocka_unit_test_setup_teardown(test_json_logger,
 						test_setup_sqlite_db,
 						test_teardown_sqlite_db),
+		cmocka_unit_test(test_bad_actor_to_json_invalid_utf8),
 #if HAVE_RUST != 0
 		cmocka_unit_test(test_sentrypeer_rust),
 #endif

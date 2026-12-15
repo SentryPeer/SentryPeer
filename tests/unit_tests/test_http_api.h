@@ -15,6 +15,7 @@
 #define SENTRYPEER_TEST_HTTP_API_H 1
 
 void test_http_api_get(void **state);
+void test_http_api_numbers_invalid_utf8(void **state);
 void test_route_regex_check(void **state);
 
 #endif //SENTRYPEER_TEST_HTTP_API_H
