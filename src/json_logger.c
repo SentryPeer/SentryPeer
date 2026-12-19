@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <jansson.h>
 #include <string.h>
+#include <pthread.h>
 
 #include "json_logger.h"
 #include "config.h"
@@ -26,10 +27,11 @@
 #include "sentrypeer_rust.h"
 #endif
 
+static pthread_mutex_t oauth2_mutex = PTHREAD_MUTEX_INITIALIZER;
+
 #define BAD_ACTOR_JSON_FMT                                                     \
 	"{s:s,s:s,s:s,s:s,s:s,s:s,s:s,s:s,s:s,s:s,s:s,s:s,s:s}"
 #define AUTH0_CLIENT_CREDS_JSON_FMT "{s:s,s:s,s:s,s:s}"
-#define AUTH0_MAX_BEARER_TOKEN_LEN 4096
 #define SENTRYPEER_USERAGENT "SentryPeer/1.0"
 
 typedef struct memory_struct memory_struct;
@@ -67,12 +69,10 @@ static void http_cleanup_curl(CURL *curl, struct curl_slist *headers)
 {
 	curl_easy_cleanup(curl);
 	curl_slist_free_all(headers);
-
-	// We are done with libcurl, so clean it up
-	curl_global_cleanup();
 }
 
-static int request_oauth2_bearer_token(sentrypeer_config *config, CURL *curl)
+static int request_oauth2_bearer_token(const sentrypeer_config *config,
+				       CURL *curl, char **token_out)
 {
 	CURLcode res;
 	memory_struct chunk;
@@ -165,79 +165,12 @@ static int request_oauth2_bearer_token(sentrypeer_config *config, CURL *curl)
 			json_string_value(access_token));
 	}
 
-	config->oauth2_access_token =
-		util_duplicate_string(json_string_value(access_token));
-
-	if (config->debug_mode || config->verbose_mode) {
-		fprintf(stderr, "Retrieved access_token from config: %s\n",
-			config->oauth2_access_token);
-	}
+	*token_out = util_duplicate_string(json_string_value(access_token));
 
 	json_decref(json_obj);
 	free(chunk.memory);
 	free(json_string);
 
-	return EXIT_SUCCESS;
-}
-
-static int set_oauth2_bearer_token_header(const sentrypeer_config *config,
-					  CURL *curl,
-					  struct curl_slist *headers)
-{
-	CURLcode res;
-
-	size_t oauth2_bearer_header_len = strlen("Authorization: Bearer ") +
-					  AUTH0_MAX_BEARER_TOKEN_LEN + 1;
-
-	char *oauth2_bearer_header = malloc(oauth2_bearer_header_len);
-	if (!oauth2_bearer_header) {
-		return EXIT_FAILURE;
-	}
-
-	if (snprintf(oauth2_bearer_header, oauth2_bearer_header_len,
-		     "Authorization: Bearer %s",
-		     config->oauth2_access_token) < 0) {
-		perror("snprintf() failed.");
-
-		free(oauth2_bearer_header);
-		return EXIT_FAILURE;
-	}
-	assert(oauth2_bearer_header);
-
-	headers = curl_slist_append(
-		headers, util_duplicate_string(oauth2_bearer_header));
-	assert(headers);
-
-	// Set the new HTTP headers
-	res = curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-	if (res != CURLE_OK) {
-		fprintf(stderr, "curl_easy_setopt() failed: %s\n",
-			curl_easy_strerror(res));
-
-		free(oauth2_bearer_header);
-
-		return EXIT_FAILURE;
-	}
-
-	free(oauth2_bearer_header);
-
-	return EXIT_SUCCESS;
-}
-
-static int get_and_set_oauth2_bearer_token(sentrypeer_config *config,
-					   CURL *curl,
-					   struct curl_slist *headers)
-{
-	if (request_oauth2_bearer_token(config, curl) != EXIT_SUCCESS) {
-		fprintf(stderr, "Failed to get OAuth2 Bearer token.\n");
-		return EXIT_FAILURE;
-	}
-
-	if (set_oauth2_bearer_token_header(config, curl, headers) !=
-	    EXIT_SUCCESS) {
-		fprintf(stderr, "Failed to set OAuth2 Bearer token header.\n");
-		return EXIT_FAILURE;
-	}
 	return EXIT_SUCCESS;
 }
 
@@ -459,158 +392,109 @@ int json_log_bad_actor(const sentrypeer_config *config,
 	return EXIT_SUCCESS;
 }
 
-int json_http_post_bad_actor(sentrypeer_config *config,
-			     const bad_actor *bad_actor_to_log)
+// Sets what every request to the WebHook and token URLs shares
+static CURLcode set_common_curl_options(CURL *curl)
 {
-	CURL *curl;
-	CURLcode res;
-
-	curl_global_init(CURL_GLOBAL_ALL);
-	curl = curl_easy_init();
-
-	if (!curl) {
-		fprintf(stderr, "curl_easy_init() failed\n");
-		return EXIT_FAILURE;
-	}
-
-	struct curl_slist *headers = 0;
-	headers = curl_slist_append(headers, "Content-Type: application/json");
-
-	char *json_string =
-		bad_actor_to_json(config,
-				  bad_actor_to_log); // Caller must free
-	if (json_string == NULL) {
-		fprintf(stderr, "Failed to convert bad actor to json.\n");
-
-		free(json_string);
-		http_cleanup_curl(curl, headers);
-
-		return EXIT_FAILURE;
-	}
-
-	res = curl_easy_setopt(curl, CURLOPT_USERAGENT, SENTRYPEER_USERAGENT);
+	CURLcode res = curl_easy_setopt(curl, CURLOPT_USERAGENT,
+					SENTRYPEER_USERAGENT);
 	if (res != CURLE_OK) {
-		fprintf(stderr, "curl_easy_setopt() failed: %s\n",
-			curl_easy_strerror(res));
-
-		free(json_string);
-		http_cleanup_curl(curl, headers);
-
-		return EXIT_FAILURE;
+		return res;
 	}
 
 	// Enables TLSv1.2 / TLSv1.3 version only
 	res = curl_easy_setopt(curl, CURLOPT_SSLVERSION,
 			       CURL_SSLVERSION_TLSv1_2);
 	if (res != CURLE_OK) {
-		fprintf(stderr, "curl_easy_setopt() failed: %s\n",
-			curl_easy_strerror(res));
-
-		free(json_string);
-		http_cleanup_curl(curl, headers);
-
-		return EXIT_FAILURE;
+		return res;
 	}
 
 	// Complete within 2 seconds
-	res = curl_easy_setopt(curl, CURLOPT_TIMEOUT, 2L);
+	return curl_easy_setopt(curl, CURLOPT_TIMEOUT, 2L);
+}
+
+// Returns a new token that the caller must free, or NULL
+static char *fetch_oauth2_access_token(const sentrypeer_config *config)
+{
+	CURL *curl = curl_easy_init();
+	if (!curl) {
+		fprintf(stderr, "curl_easy_init() failed\n");
+		return NULL;
+	}
+
+	struct curl_slist *headers =
+		curl_slist_append(NULL, "Content-Type: application/json");
+	char *token = NULL;
+
+	CURLcode res = set_common_curl_options(curl);
+	if (res == CURLE_OK) {
+		res = curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+	}
 	if (res != CURLE_OK) {
 		fprintf(stderr, "curl_easy_setopt() failed: %s\n",
 			curl_easy_strerror(res));
+	} else if (request_oauth2_bearer_token(config, curl, &token) !=
+		   EXIT_SUCCESS) {
+		free(token);
+		token = NULL;
+	}
 
-		free(json_string);
-		http_cleanup_curl(curl, headers);
+	http_cleanup_curl(curl, headers);
+	return token;
+}
 
+// Makes one POST. Returns EXIT_SUCCESS if the server answered, and its
+// status in http_response_code.
+static int post_bad_actor_json(const sentrypeer_config *config,
+			       const char *json_string, const char *token,
+			       long *http_response_code)
+{
+	CURL *curl = curl_easy_init();
+	if (!curl) {
+		fprintf(stderr, "curl_easy_init() failed\n");
 		return EXIT_FAILURE;
 	}
 
-	// We already have an access token, so we set it in our header
-	if (config->oauth2_mode) {
-		if (config->oauth2_access_token != 0) {
-			if (set_oauth2_bearer_token_header(
-				    config, curl, headers) != EXIT_SUCCESS) {
-				fprintf(stderr,
-					"Failed to set OAuth2 Bearer token header.\n");
+	struct curl_slist *headers = 0;
+	CURLcode res = set_common_curl_options(curl);
 
-				free(json_string);
-				http_cleanup_curl(curl, headers);
+	if (res == CURLE_OK && config->oauth2_mode) {
+		headers = curl_slist_append(headers,
+					    "Content-Type: application/json");
 
-				return EXIT_FAILURE;
-			}
-		} else {
-			// Set our normal headers
-			res = curl_easy_setopt(curl, CURLOPT_HTTPHEADER,
-					       headers);
-			if (res != CURLE_OK) {
-				fprintf(stderr,
-					"curl_easy_setopt() failed: %s\n",
-					curl_easy_strerror(res));
-
-				free(json_string);
-				http_cleanup_curl(curl, headers);
-
-				return EXIT_FAILURE;
-			}
-		}
-	}
-
-	if (config->oauth2_mode && config->oauth2_access_token == 0) {
-		if (get_and_set_oauth2_bearer_token(config, curl, headers) !=
-		    EXIT_SUCCESS) {
-			fprintf(stderr,
-				"Failed to get and set OAuth2 Bearer token.\n");
-
-			free(json_string);
+		const char prefix[] = "Authorization: Bearer ";
+		size_t header_len = sizeof(prefix) + strlen(token);
+		char *bearer_header = malloc(header_len);
+		if (!bearer_header) {
 			http_cleanup_curl(curl, headers);
-
 			return EXIT_FAILURE;
 		}
-	}
+		snprintf(bearer_header, header_len, "%s%s", prefix, token);
+		// curl_slist_append() keeps its own copy
+		struct curl_slist *with_bearer =
+			curl_slist_append(headers, bearer_header);
+		free(bearer_header);
+		if (!with_bearer) {
+			http_cleanup_curl(curl, headers);
+			return EXIT_FAILURE;
+		}
+		headers = with_bearer;
 
-	// Reset the JSON payload as it might have been changed by get_and_set_oauth2_bearer_token
-	res = curl_easy_setopt(curl, CURLOPT_POSTFIELDS, json_string);
+		res = curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+	}
+	if (res == CURLE_OK) {
+		res = curl_easy_setopt(curl, CURLOPT_POSTFIELDS, json_string);
+	}
+	if (res == CURLE_OK) {
+		res = curl_easy_setopt(curl, CURLOPT_URL, config->webhook_url);
+	}
+	if (res == CURLE_OK) {
+		res = curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION,
+				       ignore_data);
+	}
 	if (res != CURLE_OK) {
 		fprintf(stderr, "curl_easy_setopt() failed: %s\n",
 			curl_easy_strerror(res));
-
-		free(json_string);
 		http_cleanup_curl(curl, headers);
-
-		return EXIT_FAILURE;
-	}
-
-	// Reset the URL as it might have been changed by get_and_set_oauth2_bearer_token
-	res = curl_easy_setopt(curl, CURLOPT_URL, config->webhook_url);
-	if (res != CURLE_OK) {
-		fprintf(stderr, "curl_easy_setopt() failed: %s\n",
-			curl_easy_strerror(res));
-
-		free(json_string);
-		http_cleanup_curl(curl, headers);
-
-		return EXIT_FAILURE;
-	}
-
-	// Stop writing to stdout
-	res = curl_easy_setopt(curl, CURLOPT_WRITEDATA, NULL);
-	if (res != CURLE_OK) {
-		fprintf(stderr, "curl_easy_setopt() failed: %s\n",
-			curl_easy_strerror(res));
-
-		free(json_string);
-		http_cleanup_curl(curl, headers);
-
-		return EXIT_FAILURE;
-	}
-
-	res = curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, ignore_data);
-	if (res != CURLE_OK) {
-		fprintf(stderr, "curl_easy_setopt() failed: %s\n",
-			curl_easy_strerror(res));
-
-		free(json_string);
-		http_cleanup_curl(curl, headers);
-
 		return EXIT_FAILURE;
 	}
 
@@ -618,70 +502,127 @@ int json_http_post_bad_actor(sentrypeer_config *config,
 	if (res != CURLE_OK) {
 		fprintf(stderr, "WebHook POSTing failed: %d, %s\n", res,
 			curl_easy_strerror(res));
-
-		free(json_string);
 		http_cleanup_curl(curl, headers);
-
 		return EXIT_FAILURE;
 	}
 
-	long http_response_code = 0;
-	curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_response_code);
-	if (http_response_code != 200 && http_response_code != 201) {
+	curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, http_response_code);
+	http_cleanup_curl(curl, headers);
+	return EXIT_SUCCESS;
+}
+
+int json_http_post_bad_actor(sentrypeer_config *config,
+			     const bad_actor *bad_actor_to_log)
+{
+	char *json_string =
+		bad_actor_to_json(config,
+				  bad_actor_to_log); // Caller must free
+	if (json_string == NULL) {
+		fprintf(stderr, "Failed to convert bad actor to json.\n");
+		return EXIT_FAILURE;
+	}
+
+	curl_global_init(CURL_GLOBAL_ALL);
+
+	int result = EXIT_FAILURE;
+	// A rejected token has probably expired (they last a day), so
+	// fetch a new one and try once more.
+	for (int attempt = 0; attempt < 2; attempt++) {
+		char *token = NULL;
 		if (config->oauth2_mode) {
-			if (http_response_code == 401 ||
-			    http_response_code == 403) {
-				// The token has probably expired (lasts 86400 seconds - 1 day)
-				// Let's reset it and get a new one
-				if (config->oauth2_access_token != 0) {
-					free(config->oauth2_access_token);
-					config->oauth2_access_token = 0;
-				}
-				if (json_http_post_bad_actor(
-					    config, bad_actor_to_log) !=
-				    EXIT_SUCCESS) {
+			token = oauth2_access_token_copy(config);
+			if (token == NULL) {
+				token = fetch_oauth2_access_token(config);
+				if (token == NULL) {
 					fprintf(stderr,
-						"Failed to POST bad actor.\n");
-
-					return EXIT_FAILURE;
+						"Failed to get OAuth2 Bearer token.\n");
+					break;
 				}
-			} else {
-				fprintf(stderr,
-					"WebHook POSTing failed: HTTP response code %ld\n",
-					http_response_code);
-
-				free(json_string);
-				http_cleanup_curl(curl, headers);
-
-				return EXIT_FAILURE;
+				oauth2_access_token_store(config, token);
 			}
+		}
+
+		long http_response_code = 0;
+		if (post_bad_actor_json(config, json_string, token,
+					&http_response_code) != EXIT_SUCCESS) {
+			free(token);
+			break;
+		}
+
+		if (http_response_code == 200 || http_response_code == 201) {
+			if (config->debug_mode || config->verbose_mode) {
+				fprintf(stderr,
+					"WebHook POSTing succeeded: HTTP response code %ld\n",
+					http_response_code);
+			}
+			free(token);
+			result = EXIT_SUCCESS;
+			break;
+		}
+
+		int retry = config->oauth2_mode && attempt == 0 &&
+			    (http_response_code == 401 ||
+			     http_response_code == 403);
+		if (retry) {
+			oauth2_access_token_invalidate(config, token);
 		} else {
 			fprintf(stderr,
 				"WebHook POSTing failed: HTTP response code %ld\n",
 				http_response_code);
-
-			free(json_string);
-			http_cleanup_curl(curl, headers);
-
-			return EXIT_FAILURE;
+		}
+		free(token);
+		if (!retry) {
+			break;
 		}
 	}
 
 	free(json_string);
-	http_cleanup_curl(curl, headers);
+	curl_global_cleanup();
+	return result;
+}
 
-	if (config->debug_mode || config->verbose_mode) {
-		fprintf(stderr,
-			"WebHook POSTing succeeded: HTTP response code %ld\n",
-			http_response_code);
+char *oauth2_access_token_copy(sentrypeer_config *config)
+{
+	char *token = NULL;
+
+	pthread_mutex_lock(&oauth2_mutex);
+	if (config->oauth2_access_token != 0) {
+		token = util_duplicate_string(config->oauth2_access_token);
 	}
-	return EXIT_SUCCESS;
+	pthread_mutex_unlock(&oauth2_mutex);
+
+	return token;
+}
+
+void oauth2_access_token_store(sentrypeer_config *config, const char *token)
+{
+	pthread_mutex_lock(&oauth2_mutex);
+	// Keep a token another thread fetched first; both are valid
+	if (config->oauth2_access_token == 0) {
+		config->oauth2_access_token = util_duplicate_string(token);
+	}
+	pthread_mutex_unlock(&oauth2_mutex);
+}
+
+void oauth2_access_token_invalidate(sentrypeer_config *config,
+				    const char *rejected)
+{
+	pthread_mutex_lock(&oauth2_mutex);
+	// Another thread may already have replaced it with a new token
+	if (config->oauth2_access_token != 0 && rejected != NULL &&
+	    strcmp(config->oauth2_access_token, rejected) == 0) {
+		free(config->oauth2_access_token);
+		config->oauth2_access_token = 0;
+	}
+	pthread_mutex_unlock(&oauth2_mutex);
 }
 
 void free_oauth2_access_token(sentrypeer_config *config)
 {
+	pthread_mutex_lock(&oauth2_mutex);
 	if (config->oauth2_access_token != 0) {
 		free(config->oauth2_access_token);
 		config->oauth2_access_token = 0;
 	}
+	pthread_mutex_unlock(&oauth2_mutex);
 }

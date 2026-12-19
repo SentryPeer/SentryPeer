@@ -85,7 +85,9 @@ fn main() {
             "SENTRYPEER_OAUTH2_TOKEN_URL|SENTRYPEER_OAUTH2_GRANT_TYPE|SENTRYPEER_OAUTH2_AUDIENCE",
         )
         // json_logger.h
-        .allowlist_function("free_oauth2_access_token")
+        .allowlist_function(
+            "free_oauth2_access_token|oauth2_access_token_copy|oauth2_access_token_store|oauth2_access_token_invalidate",
+        )
         // Set whether string constants should be generated as &CStr instead of &[u8].
         .generate_cstr(true)
         // Tell cargo to invalidate the built crate whenever any of the

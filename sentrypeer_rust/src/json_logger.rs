@@ -19,8 +19,8 @@ use std::io::{BufWriter, Write};
 // Our C FFI functions
 use crate::{
     PACKAGE_NAME, PACKAGE_VERSION, SENTRYPEER_OAUTH2_AUDIENCE, SENTRYPEER_OAUTH2_GRANT_TYPE,
-    SENTRYPEER_OAUTH2_TOKEN_URL, bad_actor, bad_actor_new, free_oauth2_access_token,
-    sentrypeer_config, util_duplicate_string,
+    SENTRYPEER_OAUTH2_TOKEN_URL, bad_actor, bad_actor_new, oauth2_access_token_copy,
+    oauth2_access_token_invalidate, oauth2_access_token_store, sentrypeer_config,
 };
 
 fn c_char_ptr_to_str<'a>(ptr: *const c_char) -> &'a str {
@@ -222,6 +222,94 @@ pub(crate) unsafe extern "C" fn json_log_bad_actor_rs(
     write_result
 }
 
+/// Returns a copy of the cached OAuth2 token, if there is one.
+fn cached_oauth2_token(sentrypeer_c_config: *mut sentrypeer_config) -> Option<String> {
+    let token = unsafe { oauth2_access_token_copy(sentrypeer_c_config) };
+    if token.is_null() {
+        return None;
+    }
+    let copy = unsafe { CStr::from_ptr(token) }
+        .to_string_lossy()
+        .into_owned();
+    // The C copy was made with malloc()
+    unsafe { libc::free(token.cast()) };
+    Some(copy)
+}
+
+fn fetch_oauth2_token(
+    sentrypeer_c_config: *mut sentrypeer_config,
+    debug_mode: bool,
+) -> Option<String> {
+    if debug_mode {
+        eprintln!("Requesting OAuth2 Bearer Token");
+    }
+
+    let client_id = c_char_ptr_to_str((unsafe { *sentrypeer_c_config }).oauth2_client_id);
+    let client_secret = c_char_ptr_to_str((unsafe { *sentrypeer_c_config }).oauth2_client_secret);
+
+    let json_client_creds = serde_json::json!({
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "audience": cli::cstr_to_string(SENTRYPEER_OAUTH2_AUDIENCE),
+        "grant_type": cli::cstr_to_string(SENTRYPEER_OAUTH2_GRANT_TYPE)
+    });
+
+    if debug_mode {
+        eprintln!("Client credentials in JSON format: {json_client_creds}");
+    }
+
+    let url = cli::cstr_to_string(SENTRYPEER_OAUTH2_TOKEN_URL);
+    let res = match reqwest::blocking::Client::new()
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .body(json_client_creds.to_string())
+        .send()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("OAuth2 Token Request POSTing failed: {e}");
+            return None;
+        }
+    };
+
+    if res.status() != 200 {
+        eprintln!(
+            "OAuth2 Token Request POSTing failed: HTTP response code: {:?}",
+            res.status()
+        );
+        return None;
+    }
+
+    let access_token_json = match res.json::<serde_json::Value>() {
+        Ok(val) => val,
+        Err(e) => {
+            eprintln!("Failed to parse JSON response: {e}");
+            return None;
+        }
+    };
+
+    let Some(access_token) = access_token_json
+        .get("access_token")
+        .and_then(|v| v.as_str())
+    else {
+        eprintln!("Failed to get access_token from JSON response");
+        return None;
+    };
+
+    if debug_mode {
+        eprintln!("Got access_token: {access_token:?}");
+    }
+
+    let Ok(access_token_c_str) = CString::new(access_token) else {
+        eprintln!("access_token is not a valid C string");
+        return None;
+    };
+
+    // C keeps its own copy
+    unsafe { oauth2_access_token_store(sentrypeer_c_config, access_token_c_str.as_ptr()) };
+    Some(access_token.to_string())
+}
+
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn json_http_post_bad_actor_rs(
     sentrypeer_c_config: *mut sentrypeer_config,
@@ -231,182 +319,76 @@ pub(crate) unsafe extern "C" fn json_http_post_bad_actor_rs(
         return libc::EXIT_FAILURE;
     }
 
-    let debug_mode = (unsafe { *sentrypeer_c_config }).debug_mode;
-    let verbose_mode = (unsafe { *sentrypeer_c_config }).verbose_mode;
+    let debug_mode = (unsafe { *sentrypeer_c_config }).debug_mode
+        || (unsafe { *sentrypeer_c_config }).verbose_mode;
 
     let json = unsafe { bad_actor_to_json_rs(sentrypeer_c_config, bad_actor_event) };
     if json.is_null() {
         return libc::EXIT_FAILURE;
     }
-    let json_str = match unsafe { CStr::from_ptr(json) }.to_str() {
-        Ok(s) => s,
+    let json_string = match unsafe { CStr::from_ptr(json) }.to_str() {
+        Ok(s) => s.to_string(),
         Err(e) => {
             eprintln!("Invalid UTF-8 in generated JSON: {e}");
             unsafe { free_json_rs(json) };
             return libc::EXIT_FAILURE;
         }
     };
+    unsafe { free_json_rs(json) };
 
-    // We already have an access token, so we set it in our header
-    if (unsafe { *sentrypeer_c_config }).oauth2_mode {
-        if (unsafe { *sentrypeer_c_config })
-            .oauth2_access_token
-            .is_null()
-        {
-            if debug_mode || verbose_mode {
-                eprintln!("Requesting OAuth2 Bearer Token");
-            }
+    if !(unsafe { *sentrypeer_c_config }).oauth2_mode {
+        return libc::EXIT_SUCCESS;
+    }
 
-            let client_id = (unsafe { *sentrypeer_c_config }).oauth2_client_id;
-            let client_id_str = c_char_ptr_to_str(client_id);
+    let url_str = c_char_ptr_to_str((unsafe { *sentrypeer_c_config }).webhook_url);
 
-            let client_secret = (unsafe { *sentrypeer_c_config }).oauth2_client_secret;
-            let client_secret_str = c_char_ptr_to_str(client_secret);
+    // A rejected token has probably expired (they last a day), so fetch a
+    // new one and try once more.
+    for attempt in 0..2 {
+        let Some(access_token) = cached_oauth2_token(sentrypeer_c_config)
+            .or_else(|| fetch_oauth2_token(sentrypeer_c_config, debug_mode))
+        else {
+            return libc::EXIT_FAILURE;
+        };
 
-            let audience = cli::cstr_to_string(SENTRYPEER_OAUTH2_AUDIENCE);
-            let grant_type = cli::cstr_to_string(SENTRYPEER_OAUTH2_GRANT_TYPE);
-
-            let json_client_creds = serde_json::json!({
-                "client_id": client_id_str,
-                "client_secret": client_secret_str,
-                "audience": audience,
-                "grant_type": grant_type
-            });
-
-            if debug_mode || verbose_mode {
-                eprintln!("Client credentials in JSON format: {json_client_creds}");
-            }
-
-            // Send the request to get the access token
-            let url = cli::cstr_to_string(SENTRYPEER_OAUTH2_TOKEN_URL);
-            let client = reqwest::blocking::Client::new();
-            let res = match client
-                .post(&url)
-                .header("Content-Type", "application/json")
-                .body(json_client_creds.to_string())
-                .send()
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("OAuth2 Token Request POSTing failed: {e}");
-                    unsafe { free_json_rs(json) };
-                    return libc::EXIT_FAILURE;
-                }
-            };
-
-            if res.status() != 200 {
-                eprintln!(
-                    "OAuth2 Token Request POSTing failed: HTTP response code: {:?}",
-                    res.status()
-                );
-                unsafe { free_json_rs(json) };
-                return libc::EXIT_FAILURE;
-            }
-
-            let access_token_json = match res.json::<serde_json::Value>() {
-                Ok(val) => val,
-                Err(e) => {
-                    eprintln!("Failed to parse JSON response: {e}");
-                    unsafe { free_json_rs(json) };
-                    return libc::EXIT_FAILURE;
-                }
-            };
-
-            let Some(access_token) = access_token_json
-                .get("access_token")
-                .and_then(|v| v.as_str())
-            else {
-                eprintln!("Failed to get access_token from JSON response");
-                unsafe { free_json_rs(json) };
-                return libc::EXIT_FAILURE;
-            };
-
-            if debug_mode || verbose_mode {
-                eprintln!("Got access_token: {access_token:?}");
-            }
-
-            let Ok(access_token_c_str) = CString::new(access_token) else {
-                eprintln!("access_token is not a valid C string");
-                unsafe { free_json_rs(json) };
-                return libc::EXIT_FAILURE;
-            };
-
-            unsafe {
-                (*sentrypeer_c_config).oauth2_access_token =
-                    util_duplicate_string(access_token_c_str.as_ptr());
-            };
-
-            if debug_mode || verbose_mode {
-                eprintln!("Retrieved access_token from config: {:?}", unsafe {
-                    CStr::from_ptr((*sentrypeer_c_config).oauth2_access_token)
-                        .to_str()
-                        .unwrap_or("")
-                });
-            }
-        }
-
-        // Now we have an access token, we can send the JSON to the webhook URL
-        let access_token = (unsafe { *sentrypeer_c_config }).oauth2_access_token;
-        let access_token_str = c_char_ptr_to_str(access_token);
-
-        let url = (unsafe { *sentrypeer_c_config }).webhook_url;
-        let url_str = c_char_ptr_to_str(url);
-
-        let client = reqwest::blocking::Client::new();
-        let res = match client
+        let res = match reqwest::blocking::Client::new()
             .post(url_str)
-            .header("Authorization", format!("Bearer {access_token_str}"))
+            .header("Authorization", format!("Bearer {access_token}"))
             .header("Content-Type", "application/json")
-            .body(json_str.to_string())
+            .body(json_string.clone())
             .send()
         {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("WebHook POSTing failed: {e}");
-                unsafe { free_json_rs(json) };
                 return libc::EXIT_FAILURE;
             }
         };
 
-        if res.status() != 200 && res.status() != 201 {
-            let res_status = res.status();
-            unsafe { free_json_rs(json) };
-            return if res_status == 401 || res_status == 403 {
-                // The token has probably expired (lasts 86400 seconds - 1 day)
-                // Let's reset it and get a new one
-                if debug_mode || verbose_mode {
-                    eprintln!("OAuth2 access token expired, resetting.");
-                }
-                unsafe { free_oauth2_access_token(sentrypeer_c_config) };
+        let status = res.status();
+        if status == 200 || status == 201 {
+            if debug_mode {
+                eprintln!("WebHook POSTing succeeded: HTTP response code {status:?}");
+            }
+            return libc::EXIT_SUCCESS;
+        }
 
-                if unsafe { json_http_post_bad_actor_rs(sentrypeer_c_config, bad_actor_event) }
-                    != libc::EXIT_SUCCESS
-                {
-                    eprintln!("Failed to POST bad actor.");
-                    libc::EXIT_FAILURE
-                } else {
-                    eprintln!("WebHook POSTing failed: HTTP response code: {res_status:?}");
-                    libc::EXIT_FAILURE
-                }
-            } else {
-                eprintln!("WebHook POSTing failed: HTTP response code: {res_status:?}");
-                libc::EXIT_FAILURE
+        if attempt == 0 && (status == 401 || status == 403) {
+            if debug_mode {
+                eprintln!("OAuth2 access token rejected, getting a new one.");
+            }
+            let Ok(rejected) = CString::new(access_token) else {
+                return libc::EXIT_FAILURE;
             };
+            unsafe { oauth2_access_token_invalidate(sentrypeer_c_config, rejected.as_ptr()) };
+            continue;
         }
 
-        if debug_mode || verbose_mode {
-            eprintln!(
-                "WebHook POSTing succeeded: HTTP response code {:?}",
-                res.status()
-            );
-        }
-
-        unsafe { free_json_rs(json) };
-        return libc::EXIT_SUCCESS;
+        eprintln!("WebHook POSTing failed: HTTP response code: {status:?}");
+        return libc::EXIT_FAILURE;
     }
 
-    unsafe { free_json_rs(json) };
-    libc::EXIT_SUCCESS
+    libc::EXIT_FAILURE
 }
 
 #[cfg(test)]
