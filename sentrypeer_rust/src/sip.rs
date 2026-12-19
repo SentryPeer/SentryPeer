@@ -19,12 +19,13 @@ use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::os::raw::c_char;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, WriteHalf};
 use tokio::net::TcpListener;
 use tokio::net::UdpSocket;
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 use tokio_rustls::{TlsAcceptor, rustls};
 
 use crate::config::{SentryPeerConfig, create_certs, load_all_configs, load_certs, load_key};
@@ -848,6 +849,10 @@ fn packet_to_cstring(buf: &[u8]) -> Option<CString> {
     CString::new(bytes).ok()
 }
 
+const MAX_CONCURRENT_SAVES: usize = 64;
+static SAVE_PERMITS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_SAVES);
+static DROPPED_SAVES: AtomicU64 = AtomicU64::new(0);
+
 /// Logs a packet. Returns `EXIT_SUCCESS`, `EXIT_FAILURE` if it could not be
 /// parsed, or `SIP_LOG_EVENT_NOT_SAVED` if it was parsed but not saved.
 /// Saving can wait on the database lock or a webhook, so it runs on a
@@ -860,7 +865,15 @@ pub async fn log_sip_packet(
     listen_addr: SocketAddr,
     transport_type: &'static str,
 ) -> i32 {
+    let Ok(permit) = SAVE_PERMITS.try_acquire() else {
+        let dropped = DROPPED_SAVES.fetch_add(1, Ordering::Relaxed) + 1;
+        if dropped.is_power_of_two() {
+            eprintln!("Dropped {dropped} SIP packets because the save limit was reached");
+        }
+        return libc::EXIT_FAILURE;
+    };
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         log_sip_packet_blocking(
             sentrypeer_c_config,
             buf,
