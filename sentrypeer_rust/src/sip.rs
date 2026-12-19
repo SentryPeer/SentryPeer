@@ -25,7 +25,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, WriteHalf};
 use tokio::net::TcpListener;
 use tokio::net::UdpSocket;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Semaphore, SemaphorePermit, oneshot};
 use tokio_rustls::{TlsAcceptor, rustls};
 
 use crate::config::{SentryPeerConfig, create_certs, load_all_configs, load_certs, load_key};
@@ -853,6 +853,18 @@ const MAX_CONCURRENT_SAVES: usize = 64;
 static SAVE_PERMITS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_SAVES);
 static DROPPED_SAVES: AtomicU64 = AtomicU64::new(0);
 
+/// Takes a save slot, or counts the packet as dropped when all are in use.
+fn reserve_save<'a>(permits: &'a Semaphore, dropped: &AtomicU64) -> Option<SemaphorePermit<'a>> {
+    let Ok(permit) = permits.try_acquire() else {
+        let count = dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        if count.is_power_of_two() {
+            eprintln!("Dropped {count} SIP packets because the save limit was reached");
+        }
+        return None;
+    };
+    Some(permit)
+}
+
 /// Logs a packet. Returns `EXIT_SUCCESS`, `EXIT_FAILURE` if it could not be
 /// parsed, or `SIP_LOG_EVENT_NOT_SAVED` if it was parsed but not saved.
 /// Saving can wait on the database lock or a webhook, so it runs on a
@@ -865,11 +877,7 @@ pub async fn log_sip_packet(
     listen_addr: SocketAddr,
     transport_type: &'static str,
 ) -> i32 {
-    let Ok(permit) = SAVE_PERMITS.try_acquire() else {
-        let dropped = DROPPED_SAVES.fetch_add(1, Ordering::Relaxed) + 1;
-        if dropped.is_power_of_two() {
-            eprintln!("Dropped {dropped} SIP packets because the save limit was reached");
-        }
+    let Some(permit) = reserve_save(&SAVE_PERMITS, &DROPPED_SAVES) else {
         return libc::EXIT_FAILURE;
     };
     tokio::task::spawn_blocking(move || {
@@ -1729,5 +1737,24 @@ mod tests {
             packet_to_cstring(packet).as_deref(),
             Some(c"OPTIONS sip:1.2.3.4 SIP/2.0\r\n")
         );
+    }
+
+    #[test]
+    fn test_reserve_save_drops_when_full() {
+        let permits = Semaphore::new(2);
+        let dropped = AtomicU64::new(0);
+
+        let first = reserve_save(&permits, &dropped);
+        let second = reserve_save(&permits, &dropped);
+        assert!(first.is_some() && second.is_some());
+
+        assert!(reserve_save(&permits, &dropped).is_none());
+        assert!(reserve_save(&permits, &dropped).is_none());
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+
+        // A finished save frees its slot
+        drop(first);
+        assert!(reserve_save(&permits, &dropped).is_some());
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
     }
 }
