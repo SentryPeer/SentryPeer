@@ -849,6 +849,9 @@ fn packet_to_cstring(buf: &[u8]) -> Option<CString> {
     CString::new(bytes).ok()
 }
 
+/// Saves in progress at once. Under a flood, a packet that finds them all in
+/// use is dropped whole: it isn't logged, and it gets no reply, as replying
+/// needs the parse the save does. Memory stays bounded instead.
 const MAX_CONCURRENT_SAVES: usize = 64;
 static SAVE_PERMITS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_SAVES);
 static DROPPED_SAVES: AtomicU64 = AtomicU64::new(0);
