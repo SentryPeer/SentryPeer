@@ -76,6 +76,11 @@ int sip_message_parser(const char *incoming_sip_message, size_t packet_size,
 		return EXIT_FAILURE;
 	}
 
+	// Keep the complete input for parsing, but bound the stored message.
+	if (sip_message_length > 1024) {
+		bad_actor_event->sip_message[1024] = '\0';
+	}
+
 	// SIP Method
 	bad_actor_event->method = 0; // Clear the previous SIP method
 	// A SIP response has no method, so sip_method is NULL.
