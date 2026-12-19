@@ -18,6 +18,7 @@
 
 #include "conf.h"
 #include "bad_actor.h"
+#include <stddef.h>
 
 char *bad_actor_to_json(const sentrypeer_config *config,
 			const bad_actor *bad_actor_to_convert);
@@ -34,5 +35,24 @@ char *oauth2_access_token_copy(sentrypeer_config *config); // Caller must free
 void oauth2_access_token_store(sentrypeer_config *config, const char *token);
 void oauth2_access_token_invalidate(sentrypeer_config *config,
 				    const char *rejected);
+
+// Returns the access_token from a token response, or NULL. Caller must free.
+char *oauth2_token_from_response(long http_response_code, const char *body,
+				 size_t body_len);
+
+// How json_http_post_bad_actor() fetches a token and makes one POST, so
+// tests can replace them
+typedef struct webhook_transport webhook_transport;
+struct webhook_transport {
+	// Returns a new token that the caller must free, or NULL
+	char *(*fetch_token)(const sentrypeer_config *config, void *ctx);
+	// EXIT_SUCCESS if the server answered, with its status code
+	int (*post)(const sentrypeer_config *config, const char *json_string,
+		    const char *token, long *http_response_code, void *ctx);
+	void *ctx;
+};
+int json_http_post_with_transport(sentrypeer_config *config,
+				  const char *json_string,
+				  const webhook_transport *transport);
 
 #endif //SENTRYPEER_JSON_LOGGER_H

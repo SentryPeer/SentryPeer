@@ -108,3 +108,171 @@ void test_bad_actor_to_json_invalid_utf8(void **state)
 	bad_actor_destroy(&bad_actor_event);
 	sentrypeer_config_destroy(&config);
 }
+
+void test_oauth2_access_token_helpers(void **state)
+{
+	(void)state; /* unused */
+
+	sentrypeer_config *config = sentrypeer_config_new();
+	assert_non_null(config);
+	assert_null(oauth2_access_token_copy(config));
+
+	oauth2_access_token_store(config, "first");
+	// A token another thread stored first is kept
+	oauth2_access_token_store(config, "second");
+	char *token = oauth2_access_token_copy(config);
+	assert_string_equal(token, "first");
+
+	oauth2_access_token_invalidate(config, "second");
+	char *kept = oauth2_access_token_copy(config);
+	assert_string_equal(kept, "first");
+	free(kept);
+
+	// Matched by contents: token is a different copy from the cached one
+	oauth2_access_token_invalidate(config, token);
+	assert_null(oauth2_access_token_copy(config));
+
+	free(token);
+	sentrypeer_config_destroy(&config);
+}
+
+void test_oauth2_token_from_response(void **state)
+{
+	(void)state; /* unused */
+
+	const char good[] = "{\"access_token\":\"abc\"}";
+	assert_null(oauth2_token_from_response(500, good, strlen(good)));
+
+	const char *bad[] = {
+		"not json",
+		"[]",
+		"{}",
+		"{\"access_token\":5}",
+		"{\"access_token\":\"\"}",
+		"{\"access_token\":\"a\\u0000b\"}",
+		"{\"access_token\":\"a\\r\\nX-Evil: 1\"}",
+	};
+	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		assert_null(oauth2_token_from_response(200, bad[i],
+						       strlen(bad[i])));
+	}
+
+	char *token = oauth2_token_from_response(200, good, strlen(good));
+	assert_string_equal(token, "abc");
+	free(token);
+}
+
+// Answers each POST with the next status code, and records the tokens sent
+struct fake_webhook {
+	long codes[2];
+	char *tokens_sent[2];
+	int posts;
+	int fetches;
+	// Cache this token in place of the rejected one, as another thread would
+	const char *replace_with;
+};
+
+static char *fake_fetch_token(const sentrypeer_config *config, void *ctx)
+{
+	(void)config;
+	struct fake_webhook *fake = ctx;
+	fake->fetches++;
+	return util_duplicate_string("new");
+}
+
+static int fake_post(const sentrypeer_config *config, const char *json_string,
+		     const char *token, long *http_response_code, void *ctx)
+{
+	(void)json_string;
+	struct fake_webhook *fake = ctx;
+	assert_true(fake->posts < 2);
+	if (fake->replace_with != NULL && fake->posts == 0) {
+		sentrypeer_config *shared = (sentrypeer_config *)config;
+		free_oauth2_access_token(shared);
+		oauth2_access_token_store(shared, fake->replace_with);
+	}
+	fake->tokens_sent[fake->posts] = util_duplicate_string(token);
+	*http_response_code = fake->codes[fake->posts];
+	fake->posts++;
+	return EXIT_SUCCESS;
+}
+
+static int post_with_fake(sentrypeer_config *config, struct fake_webhook *fake)
+{
+	const webhook_transport transport = {
+		.fetch_token = fake_fetch_token,
+		.post = fake_post,
+		.ctx = fake,
+	};
+	config->oauth2_mode = true;
+	oauth2_access_token_store(config, "old");
+	return json_http_post_with_transport(config, "{}", &transport);
+}
+
+static void fake_webhook_free(struct fake_webhook *fake)
+{
+	for (int i = 0; i < fake->posts; i++) {
+		free(fake->tokens_sent[i]);
+	}
+}
+
+void test_oauth2_retry_after_rejection(void **state)
+{
+	(void)state; /* unused */
+
+	sentrypeer_config *config = sentrypeer_config_new();
+	assert_non_null(config);
+	struct fake_webhook fake = { .codes = { 401, 200 } };
+
+	assert_int_equal(post_with_fake(config, &fake), EXIT_SUCCESS);
+	assert_int_equal(fake.posts, 2);
+	assert_int_equal(fake.fetches, 1);
+	assert_string_equal(fake.tokens_sent[0], "old");
+	assert_string_equal(fake.tokens_sent[1], "new");
+	char *cached = oauth2_access_token_copy(config);
+	assert_string_equal(cached, "new");
+
+	free(cached);
+	fake_webhook_free(&fake);
+	sentrypeer_config_destroy(&config);
+}
+
+void test_oauth2_second_rejection(void **state)
+{
+	(void)state; /* unused */
+
+	sentrypeer_config *config = sentrypeer_config_new();
+	assert_non_null(config);
+	struct fake_webhook fake = { .codes = { 403, 401 } };
+
+	assert_int_equal(post_with_fake(config, &fake), EXIT_FAILURE);
+	assert_int_equal(fake.posts, 2);
+	assert_int_equal(fake.fetches, 1);
+	// The second token was refused too, so it is not kept
+	assert_null(oauth2_access_token_copy(config));
+
+	fake_webhook_free(&fake);
+	sentrypeer_config_destroy(&config);
+}
+
+void test_oauth2_rejection_keeps_newer_token(void **state)
+{
+	(void)state; /* unused */
+
+	sentrypeer_config *config = sentrypeer_config_new();
+	assert_non_null(config);
+	struct fake_webhook fake = { .codes = { 401, 200 },
+				     .replace_with = "other" };
+
+	assert_int_equal(post_with_fake(config, &fake), EXIT_SUCCESS);
+	// The retry uses the token the other thread cached, without a fetch
+	assert_int_equal(fake.fetches, 0);
+	assert_string_equal(fake.tokens_sent[0], "old");
+	assert_string_equal(fake.tokens_sent[1], "other");
+	char *cached = oauth2_access_token_copy(config);
+	assert_string_equal(cached, "other");
+
+	free(cached);
+	fake_webhook_free(&fake);
+	sentrypeer_config_destroy(&config);
+}

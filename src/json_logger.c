@@ -130,6 +130,10 @@ static int request_oauth2_bearer_token(const sentrypeer_config *config,
 
 	char *json_string = json_dumps(json_client_creds, JSON_COMPACT);
 	json_decref(json_client_creds);
+	if (json_string == NULL) {
+		free(chunk.memory);
+		return EXIT_FAILURE;
+	}
 
 	if (config->debug_mode || config->verbose_mode) {
 		fprintf(stderr, "Client credentials in JSON format: %s\n",
@@ -154,24 +158,57 @@ static int request_oauth2_bearer_token(const sentrypeer_config *config,
 		return EXIT_FAILURE;
 	}
 
-	json_t *json_obj = json_loadb(chunk.memory, chunk.size, 0, NULL);
-	assert(json_obj);
-
-	json_t *access_token = json_object_get(json_obj, "access_token");
-	assert(access_token);
-
-	if (config->debug_mode || config->verbose_mode) {
-		fprintf(stderr, "Got access_token: %s\n",
-			json_string_value(access_token));
-	}
-
-	*token_out = util_duplicate_string(json_string_value(access_token));
-
-	json_decref(json_obj);
+	long http_response_code = 0;
+	curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_response_code);
+	*token_out = oauth2_token_from_response(http_response_code,
+						chunk.memory, chunk.size);
 	free(chunk.memory);
 	free(json_string);
+	if (*token_out == NULL) {
+		return EXIT_FAILURE;
+	}
+
+	if (config->debug_mode || config->verbose_mode) {
+		fprintf(stderr, "Got access_token: %s\n", *token_out);
+	}
 
 	return EXIT_SUCCESS;
+}
+
+char *oauth2_token_from_response(long http_response_code, const char *body,
+				 size_t body_len)
+{
+	if (http_response_code != 200) {
+		fprintf(stderr,
+			"OAuth2 Token Request failed: HTTP response code %ld\n",
+			http_response_code);
+		return NULL;
+	}
+
+	json_error_t error;
+	json_t *json_obj = json_loadb(body, body_len, 0, &error);
+	if (json_obj == NULL) {
+		fprintf(stderr, "Failed to parse OAuth2 token response: %s\n",
+			error.text);
+		return NULL;
+	}
+
+	// json_object_get() returns NULL if json_obj is not an object
+	const json_t *access_token = json_object_get(json_obj, "access_token");
+	const char *value = json_string_value(access_token);
+	// The token goes in an HTTP header
+	if (value == NULL || value[0] == '\0' ||
+	    strlen(value) != json_string_length(access_token) ||
+	    strpbrk(value, "\r\n") != NULL) {
+		fprintf(stderr,
+			"OAuth2 token response has no usable access_token\n");
+		json_decref(json_obj);
+		return NULL;
+	}
+
+	char *token = util_duplicate_string(value);
+	json_decref(json_obj);
+	return token;
 }
 
 char *bad_actor_to_json(const sentrypeer_config *config,
@@ -413,8 +450,10 @@ static CURLcode set_common_curl_options(CURL *curl)
 }
 
 // Returns a new token that the caller must free, or NULL
-static char *fetch_oauth2_access_token(const sentrypeer_config *config)
+static char *fetch_oauth2_access_token(const sentrypeer_config *config,
+				       void *ctx)
 {
+	(void)ctx;
 	CURL *curl = curl_easy_init();
 	if (!curl) {
 		fprintf(stderr, "curl_easy_init() failed\n");
@@ -446,8 +485,9 @@ static char *fetch_oauth2_access_token(const sentrypeer_config *config)
 // status in http_response_code.
 static int post_bad_actor_json(const sentrypeer_config *config,
 			       const char *json_string, const char *token,
-			       long *http_response_code)
+			       long *http_response_code, void *ctx)
 {
+	(void)ctx;
 	CURL *curl = curl_easy_init();
 	if (!curl) {
 		fprintf(stderr, "curl_easy_init() failed\n");
@@ -511,19 +551,10 @@ static int post_bad_actor_json(const sentrypeer_config *config,
 	return EXIT_SUCCESS;
 }
 
-int json_http_post_bad_actor(sentrypeer_config *config,
-			     const bad_actor *bad_actor_to_log)
+int json_http_post_with_transport(sentrypeer_config *config,
+				  const char *json_string,
+				  const webhook_transport *transport)
 {
-	char *json_string =
-		bad_actor_to_json(config,
-				  bad_actor_to_log); // Caller must free
-	if (json_string == NULL) {
-		fprintf(stderr, "Failed to convert bad actor to json.\n");
-		return EXIT_FAILURE;
-	}
-
-	curl_global_init(CURL_GLOBAL_ALL);
-
 	int result = EXIT_FAILURE;
 	// A rejected token has probably expired (they last a day), so
 	// fetch a new one and try once more.
@@ -532,7 +563,8 @@ int json_http_post_bad_actor(sentrypeer_config *config,
 		if (config->oauth2_mode) {
 			token = oauth2_access_token_copy(config);
 			if (token == NULL) {
-				token = fetch_oauth2_access_token(config);
+				token = transport->fetch_token(config,
+							       transport->ctx);
 				if (token == NULL) {
 					fprintf(stderr,
 						"Failed to get OAuth2 Bearer token.\n");
@@ -543,8 +575,9 @@ int json_http_post_bad_actor(sentrypeer_config *config,
 		}
 
 		long http_response_code = 0;
-		if (post_bad_actor_json(config, json_string, token,
-					&http_response_code) != EXIT_SUCCESS) {
+		if (transport->post(config, json_string, token,
+				    &http_response_code,
+				    transport->ctx) != EXIT_SUCCESS) {
 			free(token);
 			break;
 		}
@@ -560,24 +593,48 @@ int json_http_post_bad_actor(sentrypeer_config *config,
 			break;
 		}
 
-		int retry = config->oauth2_mode && attempt == 0 &&
-			    (http_response_code == 401 ||
-			     http_response_code == 403);
-		if (retry) {
+		int rejected = config->oauth2_mode &&
+			       (http_response_code == 401 ||
+				http_response_code == 403);
+		// Don't send the next event with a token that was refused
+		if (rejected) {
 			oauth2_access_token_invalidate(config, token);
-		} else {
+		}
+		free(token);
+		if (!rejected || attempt > 0) {
 			fprintf(stderr,
 				"WebHook POSTing failed: HTTP response code %ld\n",
 				http_response_code);
-		}
-		free(token);
-		if (!retry) {
 			break;
 		}
 	}
 
-	free(json_string);
+	return result;
+}
+
+int json_http_post_bad_actor(sentrypeer_config *config,
+			     const bad_actor *bad_actor_to_log)
+{
+	char *json_string =
+		bad_actor_to_json(config,
+				  bad_actor_to_log); // Caller must free
+	if (json_string == NULL) {
+		fprintf(stderr, "Failed to convert bad actor to json.\n");
+		return EXIT_FAILURE;
+	}
+
+	const webhook_transport transport = {
+		.fetch_token = fetch_oauth2_access_token,
+		.post = post_bad_actor_json,
+		.ctx = NULL,
+	};
+
+	curl_global_init(CURL_GLOBAL_ALL);
+	int result = json_http_post_with_transport(config, json_string,
+						   &transport);
 	curl_global_cleanup();
+
+	free(json_string);
 	return result;
 }
 
