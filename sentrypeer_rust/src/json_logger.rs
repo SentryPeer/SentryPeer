@@ -16,6 +16,7 @@ use std::borrow::Cow;
 use std::ffi::{CStr, CString};
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
+use std::time::Duration;
 // Our C FFI functions
 use crate::{
     PACKAGE_NAME, PACKAGE_VERSION, SENTRYPEER_OAUTH2_AUDIENCE, SENTRYPEER_OAUTH2_GRANT_TYPE,
@@ -222,6 +223,25 @@ pub(crate) unsafe extern "C" fn json_log_bad_actor_rs(
     write_result
 }
 
+/// The C WebHook POST gives up after the same time. Two attempts, each with
+/// a token fetch, stay within the 10 s shutdown deadline.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A client that can't wait forever, as each save holds one of a few slots.
+fn http_client() -> Option<reqwest::blocking::Client> {
+    match reqwest::blocking::Client::builder()
+        .connect_timeout(HTTP_TIMEOUT)
+        .timeout(HTTP_TIMEOUT)
+        .build()
+    {
+        Ok(client) => Some(client),
+        Err(e) => {
+            eprintln!("Failed to create HTTP client: {e}");
+            None
+        }
+    }
+}
+
 /// Returns a copy of the cached OAuth2 token, if there is one.
 fn cached_oauth2_token(sentrypeer_c_config: *mut sentrypeer_config) -> Option<String> {
     let token = unsafe { oauth2_access_token_copy(sentrypeer_c_config) };
@@ -259,7 +279,7 @@ fn fetch_oauth2_token(
     }
 
     let url = cli::cstr_to_string(SENTRYPEER_OAUTH2_TOKEN_URL);
-    let res = match reqwest::blocking::Client::new()
+    let res = match http_client()?
         .post(&url)
         .header("Content-Type", "application/json")
         .body(json_client_creds.to_string())
@@ -310,6 +330,71 @@ fn fetch_oauth2_token(
     Some(access_token.to_string())
 }
 
+/// How the WebHook answered one POST.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Posted {
+    Accepted,
+    /// 401 or 403: the token was refused.
+    Rejected,
+    Failed,
+}
+
+fn post_webhook(url: &str, access_token: &str, body: &str, debug_mode: bool) -> Posted {
+    let Some(client) = http_client() else {
+        return Posted::Failed;
+    };
+    let res = match client
+        .post(url)
+        .header("Authorization", format!("Bearer {access_token}"))
+        .header("Content-Type", "application/json")
+        .body(body.to_string())
+        .send()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("WebHook POSTing failed: {e}");
+            return Posted::Failed;
+        }
+    };
+
+    let status = res.status();
+    if status == 200 || status == 201 {
+        if debug_mode {
+            eprintln!("WebHook POSTing succeeded: HTTP response code {status:?}");
+        }
+        Posted::Accepted
+    } else if status == 401 || status == 403 {
+        eprintln!("WebHook refused the OAuth2 token: HTTP response code: {status:?}");
+        Posted::Rejected
+    } else {
+        eprintln!("WebHook POSTing failed: HTTP response code: {status:?}");
+        Posted::Failed
+    }
+}
+
+/// POSTs with the cached token, or a fetched one. A rejected token has
+/// probably expired (they last a day): it is cleared, and the POST is tried
+/// once more with a new one.
+fn post_with_token_retry(
+    mut cached: impl FnMut() -> Option<String>,
+    mut fetch: impl FnMut() -> Option<String>,
+    mut post: impl FnMut(&str) -> Posted,
+    mut invalidate: impl FnMut(&str),
+) -> i32 {
+    for _attempt in 0..2 {
+        let Some(access_token) = cached().or_else(&mut fetch) else {
+            return libc::EXIT_FAILURE;
+        };
+        match post(&access_token) {
+            Posted::Accepted => return libc::EXIT_SUCCESS,
+            Posted::Failed => return libc::EXIT_FAILURE,
+            // Don't send the next event with a token that was refused
+            Posted::Rejected => invalidate(&access_token),
+        }
+    }
+    libc::EXIT_FAILURE
+}
+
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn json_http_post_bad_actor_rs(
     sentrypeer_c_config: *mut sentrypeer_config,
@@ -340,55 +425,18 @@ pub(crate) unsafe extern "C" fn json_http_post_bad_actor_rs(
         return libc::EXIT_SUCCESS;
     }
 
-    let url_str = c_char_ptr_to_str((unsafe { *sentrypeer_c_config }).webhook_url);
+    let url = c_char_ptr_to_str((unsafe { *sentrypeer_c_config }).webhook_url);
 
-    // A rejected token has probably expired (they last a day), so fetch a
-    // new one and try once more.
-    for attempt in 0..2 {
-        let Some(access_token) = cached_oauth2_token(sentrypeer_c_config)
-            .or_else(|| fetch_oauth2_token(sentrypeer_c_config, debug_mode))
-        else {
-            return libc::EXIT_FAILURE;
-        };
-
-        let res = match reqwest::blocking::Client::new()
-            .post(url_str)
-            .header("Authorization", format!("Bearer {access_token}"))
-            .header("Content-Type", "application/json")
-            .body(json_string.clone())
-            .send()
-        {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("WebHook POSTing failed: {e}");
-                return libc::EXIT_FAILURE;
+    post_with_token_retry(
+        || cached_oauth2_token(sentrypeer_c_config),
+        || fetch_oauth2_token(sentrypeer_c_config, debug_mode),
+        |access_token| post_webhook(url, access_token, &json_string, debug_mode),
+        |rejected| {
+            if let Ok(rejected) = CString::new(rejected) {
+                unsafe { oauth2_access_token_invalidate(sentrypeer_c_config, rejected.as_ptr()) };
             }
-        };
-
-        let status = res.status();
-        if status == 200 || status == 201 {
-            if debug_mode {
-                eprintln!("WebHook POSTing succeeded: HTTP response code {status:?}");
-            }
-            return libc::EXIT_SUCCESS;
-        }
-
-        if attempt == 0 && (status == 401 || status == 403) {
-            if debug_mode {
-                eprintln!("OAuth2 access token rejected, getting a new one.");
-            }
-            let Ok(rejected) = CString::new(access_token) else {
-                return libc::EXIT_FAILURE;
-            };
-            unsafe { oauth2_access_token_invalidate(sentrypeer_c_config, rejected.as_ptr()) };
-            continue;
-        }
-
-        eprintln!("WebHook POSTing failed: HTTP response code: {status:?}");
-        return libc::EXIT_FAILURE;
-    }
-
-    libc::EXIT_FAILURE
+        },
+    )
 }
 
 #[cfg(test)]
@@ -396,7 +444,7 @@ mod tests {
     use super::*;
     use crate::{
         PACKAGE_VERSION, bad_actor_destroy, bad_actor_new, http_daemon_init, http_daemon_stop,
-        sentrypeer_config_new, util_duplicate_string,
+        sentrypeer_config_destroy, sentrypeer_config_new, util_duplicate_string,
     };
     use pretty_assertions::assert_str_eq;
     use reqwest::blocking::Client;
@@ -574,6 +622,95 @@ mod tests {
 
             // Clean up
             bad_actor_destroy(Box::into_raw(Box::new(bad_actor_event)));
+        }
+        Ok(())
+    }
+
+    /// Runs post_with_token_retry() against a fake WebHook that gives these
+    /// answers. Returns its result, the tokens POSTed and the tokens cleared.
+    fn retry_with(answers: &[Posted]) -> (i32, Vec<String>, Vec<String>) {
+        let cache = std::cell::RefCell::new(Some("old".to_string()));
+        let sent = std::cell::RefCell::new(Vec::new());
+        let cleared = std::cell::RefCell::new(Vec::new());
+        let result = post_with_token_retry(
+            || cache.borrow().clone(),
+            || {
+                *cache.borrow_mut() = Some("new".to_string());
+                Some("new".to_string())
+            },
+            |token| {
+                let mut sent = sent.borrow_mut();
+                sent.push(token.to_string());
+                answers
+                    .get(sent.len() - 1)
+                    .copied()
+                    .unwrap_or(Posted::Failed)
+            },
+            |token| {
+                cleared.borrow_mut().push(token.to_string());
+                let mut cache = cache.borrow_mut();
+                if cache.as_deref() == Some(token) {
+                    *cache = None;
+                }
+            },
+        );
+        (result, sent.into_inner(), cleared.into_inner())
+    }
+
+    #[test]
+    fn test_post_retries_once_with_new_token() {
+        let (result, sent, cleared) = retry_with(&[Posted::Rejected, Posted::Accepted]);
+        assert_eq!(result, libc::EXIT_SUCCESS);
+        assert_eq!(sent, ["old", "new"]);
+        assert_eq!(cleared, ["old"]);
+    }
+
+    #[test]
+    fn test_post_clears_token_rejected_twice() {
+        let (result, sent, cleared) = retry_with(&[Posted::Rejected, Posted::Rejected]);
+        assert_eq!(result, libc::EXIT_FAILURE);
+        assert_eq!(sent, ["old", "new"]);
+        assert_eq!(cleared, ["old", "new"]);
+    }
+
+    #[test]
+    fn test_post_failure_is_not_retried() {
+        let (result, sent, cleared) = retry_with(&[Posted::Failed]);
+        assert_eq!(result, libc::EXIT_FAILURE);
+        assert_eq!(sent, ["old"]);
+        assert!(cleared.is_empty());
+    }
+
+    #[test]
+    fn test_webhook_post_times_out() -> Result<(), Box<dyn std::error::Error>> {
+        // Accepts connections but never answers
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/", listener.local_addr()?);
+
+        let started = std::time::Instant::now();
+        assert_eq!(post_webhook(&url, "token", "{}", false), Posted::Failed);
+        assert!(started.elapsed() < HTTP_TIMEOUT * 2);
+        Ok(())
+    }
+
+    #[test]
+    fn test_oauth2_token_invalidated_by_contents() -> Result<(), Box<dyn std::error::Error>> {
+        unsafe {
+            let mut sentrypeer_c_config = sentrypeer_config_new();
+            oauth2_access_token_store(sentrypeer_c_config, c"cached".as_ptr());
+
+            oauth2_access_token_invalidate(sentrypeer_c_config, c"other".as_ptr());
+            assert_eq!(
+                cached_oauth2_token(sentrypeer_c_config).as_deref(),
+                Some("cached")
+            );
+
+            // A separate copy with the same contents clears it
+            let copy = CString::new("cached")?;
+            oauth2_access_token_invalidate(sentrypeer_c_config, copy.as_ptr());
+            assert_eq!(cached_oauth2_token(sentrypeer_c_config), None);
+
+            sentrypeer_config_destroy(&mut sentrypeer_c_config);
         }
         Ok(())
     }
