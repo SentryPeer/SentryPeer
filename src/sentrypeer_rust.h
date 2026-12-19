@@ -27,6 +27,12 @@
 #include "conf.h"
 
 /**
+ * The longest request read from a TCP or TLS stream. A longer one is
+ * logged as far as it was read, but not answered.
+ */
+#define MAX_STREAM_MESSAGE_LEN (64 * 1024)
+
+/**
  * A manually created struct to represent a BadActor from bad_actor.h
  */
 typedef struct BadActor
@@ -137,7 +143,9 @@ int32_t run_sip_server(sentrypeer_config *sentrypeer_c_config);
 /**
  * # Safety
  *
- * Shutdown the tokio runtime.
+ * Shutdown the tokio runtime. `sentrypeer_c_config` must be the config given
+ * to run_sip_server(), and not be stopped from two threads at once. The C
+ * config and DHT can be freed once this returns.
  */
 int32_t shutdown_sip(const sentrypeer_config *sentrypeer_c_config);
 
