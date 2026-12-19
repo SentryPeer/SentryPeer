@@ -683,7 +683,7 @@ pub(crate) extern "C" fn run_sip_server(sentrypeer_c_config: *mut sentrypeer_con
 
             tokio::spawn(async move {
                 loop {
-                    let mut buf = [0; 1024];
+                    let mut buf = [0; 65535];
                     let (bytes_read, peer_addr) = match arc_socket.recv_from(&mut buf).await {
                         Ok(res) => res,
                         Err(err) => {

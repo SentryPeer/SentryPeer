@@ -50,7 +50,7 @@
 #include "sentrypeer_rust.h"
 #endif // HAVE_RUST
 
-#define PACKET_BUFFER_SIZE 1024
+#define PACKET_BUFFER_SIZE 65535
 
 void *sip_daemon_thread_start(void *arg)
 {
