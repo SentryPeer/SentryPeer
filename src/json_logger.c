@@ -638,7 +638,7 @@ int json_http_post_bad_actor(sentrypeer_config *config,
 	return result;
 }
 
-char *oauth2_access_token_copy(sentrypeer_config *config)
+char *oauth2_access_token_copy(const sentrypeer_config *config)
 {
 	char *token = NULL;
 
