@@ -120,6 +120,7 @@ int main(void)
 		cmocka_unit_test(test_oauth2_retry_after_rejection),
 		cmocka_unit_test(test_oauth2_second_rejection),
 		cmocka_unit_test(test_oauth2_rejection_keeps_newer_token),
+		cmocka_unit_test(test_oauth2_oversized_cached_token_cleared),
 #if HAVE_RUST != 0
 		cmocka_unit_test(test_sentrypeer_rust),
 #endif

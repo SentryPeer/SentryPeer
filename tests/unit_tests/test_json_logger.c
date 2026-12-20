@@ -294,6 +294,37 @@ void test_oauth2_second_rejection(void **state)
 	sentrypeer_config_destroy(&config);
 }
 
+void test_oauth2_oversized_cached_token_cleared(void **state)
+{
+	(void)state; /* unused */
+
+	sentrypeer_config *config = sentrypeer_config_new();
+	assert_non_null(config);
+	config->oauth2_mode = true;
+	char *oversized = malloc(OAUTH2_ACCESS_TOKEN_MAX_LEN + 2);
+	assert_non_null(oversized);
+	memset(oversized, 'a', OAUTH2_ACCESS_TOKEN_MAX_LEN + 1);
+	oversized[OAUTH2_ACCESS_TOKEN_MAX_LEN + 1] = '\0';
+	// Only something writing the cache directly can put one there
+	oauth2_access_token_store(config, oversized);
+	free(oversized);
+
+	struct fake_webhook fake = { .codes = { 200, 200 } };
+	const webhook_transport transport = {
+		.fetch_token = fake_fetch_token,
+		.post = fake_post,
+		.ctx = &fake,
+	};
+	assert_int_equal(json_http_post_with_transport(config, "{}", &transport),
+			 EXIT_FAILURE);
+	assert_int_equal(fake.posts, 0);
+	assert_int_equal(fake.fetches, 0);
+	// Cleared, so the next event fetches a new token
+	assert_null(oauth2_access_token_copy(config));
+
+	sentrypeer_config_destroy(&config);
+}
+
 void test_oauth2_rejection_keeps_newer_token(void **state)
 {
 	(void)state; /* unused */

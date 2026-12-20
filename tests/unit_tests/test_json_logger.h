@@ -22,5 +22,6 @@ void test_oauth2_token_max_len(void **state);
 void test_oauth2_retry_after_rejection(void **state);
 void test_oauth2_second_rejection(void **state);
 void test_oauth2_rejection_keeps_newer_token(void **state);
+void test_oauth2_oversized_cached_token_cleared(void **state);
 
 #endif //SENTRYPEER_TEST_JSON_LOGGER_H

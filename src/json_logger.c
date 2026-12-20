@@ -586,6 +586,16 @@ int json_http_post_with_transport(sentrypeer_config *config,
 				}
 				oauth2_access_token_store(config, token);
 			}
+			// Clear a cached token too long to send, so the next
+			// event fetches a new one instead of failing too
+			if (strnlen(token, OAUTH2_ACCESS_TOKEN_MAX_LEN + 1) >
+			    OAUTH2_ACCESS_TOKEN_MAX_LEN) {
+				fprintf(stderr,
+					"OAuth2 access token is too long\n");
+				oauth2_access_token_invalidate(config, token);
+				free(token);
+				break;
+			}
 		}
 
 		long http_response_code = 0;

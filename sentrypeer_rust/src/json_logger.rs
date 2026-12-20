@@ -398,6 +398,8 @@ fn post_with_token_retry(
         };
         if !oauth2_token_within_limit(&access_token) {
             eprintln!("access_token is longer than {OAUTH2_ACCESS_TOKEN_MAX_LEN} bytes");
+            // Clear it, so the next event fetches a new one instead of failing too
+            invalidate(&access_token);
             return libc::EXIT_FAILURE;
         }
         match post(&access_token) {
@@ -691,10 +693,12 @@ mod tests {
     #[test]
     fn test_post_rejects_oversized_cached_token() -> Result<(), Box<dyn std::error::Error>> {
         let max = usize::try_from(OAUTH2_ACCESS_TOKEN_MAX_LEN)?;
+        let oversized = "a".repeat(max + 1);
+        let cache = std::cell::RefCell::new(Some(oversized.clone()));
         let mut posted = false;
         let mut fetched = false;
         let result = post_with_token_retry(
-            || Some("a".repeat(max + 1)),
+            || cache.borrow().clone(),
             || {
                 fetched = true;
                 None
@@ -703,11 +707,18 @@ mod tests {
                 posted = true;
                 Posted::Accepted
             },
-            |_| {},
+            |token| {
+                let mut cache = cache.borrow_mut();
+                if cache.as_deref() == Some(token) {
+                    *cache = None;
+                }
+            },
         );
         assert_eq!(result, libc::EXIT_FAILURE);
         assert!(!posted);
         assert!(!fetched);
+        // Cleared, so the next event fetches a new token
+        assert_eq!(cache.into_inner(), None);
         Ok(())
     }
 
