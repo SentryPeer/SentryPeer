@@ -196,9 +196,11 @@ char *oauth2_token_from_response(long http_response_code, const char *body,
 	// json_object_get() returns NULL if json_obj is not an object
 	const json_t *access_token = json_object_get(json_obj, "access_token");
 	const char *value = json_string_value(access_token);
+	// json_string_length() is 0 for a NULL access_token
+	size_t value_len = json_string_length(access_token);
 	// The token goes in an HTTP header
-	if (value == NULL || value[0] == '\0' ||
-	    strlen(value) != json_string_length(access_token) ||
+	if (value == NULL || value_len == 0 ||
+	    memchr(value, '\0', value_len) != NULL ||
 	    strpbrk(value, "\r\n") != NULL) {
 		fprintf(stderr,
 			"OAuth2 token response has no usable access_token\n");
