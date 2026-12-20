@@ -29,6 +29,10 @@ int json_log_bad_actor(const sentrypeer_config *config,
 int json_http_post_bad_actor(sentrypeer_config *config,
 			     const bad_actor *bad_actor);
 void free_oauth2_access_token(sentrypeer_config *config);
+// Longest OAuth2 access token accepted, from the token server or the cache.
+// It is sent in an Authorization header, so it is bounded like other input.
+#define OAUTH2_ACCESS_TOKEN_MAX_LEN 4096
+
 // The cached OAuth2 token is shared by every thread that POSTs, so it is
 // only read or changed through these.
 char *oauth2_access_token_copy(const sentrypeer_config *config); // Caller must free

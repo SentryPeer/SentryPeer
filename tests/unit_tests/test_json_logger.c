@@ -11,6 +11,7 @@
                              |___/
 */
 
+#define _GNU_SOURCE // for strnlen
 #include <stdlib.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -20,6 +21,7 @@
 #include <cmocka.h>
 
 #include <string.h>
+#include <jansson.h>
 
 #include "../../src/json_logger.h"
 #include "../../src/utils.h"
@@ -160,6 +162,43 @@ void test_oauth2_token_from_response(void **state)
 	char *token = oauth2_token_from_response(200, good, strlen(good));
 	assert_string_equal(token, "abc");
 	free(token);
+}
+
+// A JSON token response whose access_token is token_len 'a's. Sets *body_len.
+static char *token_response_of_len(size_t token_len, size_t *body_len)
+{
+	char *token = malloc(token_len + 1);
+	assert_non_null(token);
+	memset(token, 'a', token_len);
+	token[token_len] = '\0';
+	json_t *obj = json_pack("{s:s}", "access_token", token);
+	free(token);
+	assert_non_null(obj);
+	char *body = json_dumps(obj, JSON_COMPACT); // Caller must free
+	json_decref(obj);
+	assert_non_null(body);
+	*body_len = strnlen(body, token_len + 64);
+	return body;
+}
+
+void test_oauth2_token_max_len(void **state)
+{
+	(void)state; /* unused */
+	size_t body_len = 0;
+
+	char *at_max =
+		token_response_of_len(OAUTH2_ACCESS_TOKEN_MAX_LEN, &body_len);
+	char *token = oauth2_token_from_response(200, at_max, body_len);
+	assert_non_null(token);
+	assert_int_equal(strnlen(token, OAUTH2_ACCESS_TOKEN_MAX_LEN + 1),
+			 OAUTH2_ACCESS_TOKEN_MAX_LEN);
+	free(token);
+	free(at_max);
+
+	char *over_max = token_response_of_len(OAUTH2_ACCESS_TOKEN_MAX_LEN + 1,
+					       &body_len);
+	assert_null(oauth2_token_from_response(200, over_max, body_len));
+	free(over_max);
 }
 
 // Answers each POST with the next status code, and records the tokens sent

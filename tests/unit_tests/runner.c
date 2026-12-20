@@ -116,6 +116,7 @@ int main(void)
 		cmocka_unit_test(test_bad_actor_to_json_invalid_utf8),
 		cmocka_unit_test(test_oauth2_access_token_helpers),
 		cmocka_unit_test(test_oauth2_token_from_response),
+		cmocka_unit_test(test_oauth2_token_max_len),
 		cmocka_unit_test(test_oauth2_retry_after_rejection),
 		cmocka_unit_test(test_oauth2_second_rejection),
 		cmocka_unit_test(test_oauth2_rejection_keeps_newer_token),

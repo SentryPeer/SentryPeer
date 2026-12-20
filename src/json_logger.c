@@ -11,6 +11,8 @@
                              |___/
 */
 
+#define _GNU_SOURCE // for strnlen
+#include <stdint.h>
 #include <stdio.h>
 #include <jansson.h>
 #include <string.h>
@@ -200,6 +202,7 @@ char *oauth2_token_from_response(long http_response_code, const char *body,
 	size_t value_len = json_string_length(access_token);
 	// The token goes in an HTTP header
 	if (value == NULL || value_len == 0 ||
+	    value_len > OAUTH2_ACCESS_TOKEN_MAX_LEN ||
 	    memchr(value, '\0', value_len) != NULL ||
 	    strpbrk(value, "\r\n") != NULL) {
 		fprintf(stderr,
@@ -504,7 +507,16 @@ static int post_bad_actor_json(const sentrypeer_config *config,
 					    "Content-Type: application/json");
 
 		const char prefix[] = "Authorization: Bearer ";
-		size_t header_len = sizeof(prefix) + strlen(token);
+		// The cache only holds checked tokens, but don't trust the length
+		size_t token_len =
+			strnlen(token, OAUTH2_ACCESS_TOKEN_MAX_LEN + 1);
+		if (token_len > OAUTH2_ACCESS_TOKEN_MAX_LEN ||
+		    token_len > SIZE_MAX - sizeof(prefix)) {
+			fprintf(stderr, "OAuth2 access token is too long\n");
+			http_cleanup_curl(curl, headers);
+			return EXIT_FAILURE;
+		}
+		size_t header_len = sizeof(prefix) + token_len;
 		char *bearer_header = malloc(header_len);
 		if (!bearer_header) {
 			http_cleanup_curl(curl, headers);

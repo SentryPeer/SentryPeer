@@ -18,6 +18,7 @@ void test_json_logger(void **state);
 void test_bad_actor_to_json_invalid_utf8(void **state);
 void test_oauth2_access_token_helpers(void **state);
 void test_oauth2_token_from_response(void **state);
+void test_oauth2_token_max_len(void **state);
 void test_oauth2_retry_after_rejection(void **state);
 void test_oauth2_second_rejection(void **state);
 void test_oauth2_rejection_keeps_newer_token(void **state);

@@ -19,9 +19,10 @@ use std::io::{BufWriter, Write};
 use std::time::Duration;
 // Our C FFI functions
 use crate::{
-    PACKAGE_NAME, PACKAGE_VERSION, SENTRYPEER_OAUTH2_AUDIENCE, SENTRYPEER_OAUTH2_GRANT_TYPE,
-    SENTRYPEER_OAUTH2_TOKEN_URL, bad_actor, bad_actor_new, oauth2_access_token_copy,
-    oauth2_access_token_invalidate, oauth2_access_token_store, sentrypeer_config,
+    OAUTH2_ACCESS_TOKEN_MAX_LEN, PACKAGE_NAME, PACKAGE_VERSION, SENTRYPEER_OAUTH2_AUDIENCE,
+    SENTRYPEER_OAUTH2_GRANT_TYPE, SENTRYPEER_OAUTH2_TOKEN_URL, bad_actor, bad_actor_new,
+    oauth2_access_token_copy, oauth2_access_token_invalidate, oauth2_access_token_store,
+    sentrypeer_config,
 };
 
 fn c_char_ptr_to_str<'a>(ptr: *const c_char) -> &'a str {
@@ -320,6 +321,11 @@ fn fetch_oauth2_token(
         eprintln!("Got access_token: {access_token:?}");
     }
 
+    if !oauth2_token_within_limit(access_token) {
+        eprintln!("access_token is longer than {OAUTH2_ACCESS_TOKEN_MAX_LEN} bytes");
+        return None;
+    }
+
     let Ok(access_token_c_str) = CString::new(access_token) else {
         eprintln!("access_token is not a valid C string");
         return None;
@@ -328,6 +334,11 @@ fn fetch_oauth2_token(
     // C keeps its own copy
     unsafe { oauth2_access_token_store(sentrypeer_c_config, access_token_c_str.as_ptr()) };
     Some(access_token.to_string())
+}
+
+/// Tokens longer than the C side accepts are refused before they're cached.
+fn oauth2_token_within_limit(access_token: &str) -> bool {
+    usize::try_from(OAUTH2_ACCESS_TOKEN_MAX_LEN).is_ok_and(|max| access_token.len() <= max)
 }
 
 /// How the WebHook answered one POST.
@@ -385,6 +396,10 @@ fn post_with_token_retry(
         let Some(access_token) = cached().or_else(&mut fetch) else {
             return libc::EXIT_FAILURE;
         };
+        if !oauth2_token_within_limit(&access_token) {
+            eprintln!("access_token is longer than {OAUTH2_ACCESS_TOKEN_MAX_LEN} bytes");
+            return libc::EXIT_FAILURE;
+        }
         match post(&access_token) {
             Posted::Accepted => return libc::EXIT_SUCCESS,
             Posted::Failed => return libc::EXIT_FAILURE,
@@ -674,6 +689,29 @@ mod tests {
     }
 
     #[test]
+    fn test_post_rejects_oversized_cached_token() -> Result<(), Box<dyn std::error::Error>> {
+        let max = usize::try_from(OAUTH2_ACCESS_TOKEN_MAX_LEN)?;
+        let mut posted = false;
+        let mut fetched = false;
+        let result = post_with_token_retry(
+            || Some("a".repeat(max + 1)),
+            || {
+                fetched = true;
+                None
+            },
+            |_| {
+                posted = true;
+                Posted::Accepted
+            },
+            |_| {},
+        );
+        assert_eq!(result, libc::EXIT_FAILURE);
+        assert!(!posted);
+        assert!(!fetched);
+        Ok(())
+    }
+
+    #[test]
     fn test_post_failure_is_not_retried() {
         let (result, sent, cleared) = retry_with(&[Posted::Failed]);
         assert_eq!(result, libc::EXIT_FAILURE);
@@ -712,6 +750,14 @@ mod tests {
 
             sentrypeer_config_destroy(&mut sentrypeer_c_config);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_oauth2_token_max_len() -> Result<(), Box<dyn std::error::Error>> {
+        let max = usize::try_from(OAUTH2_ACCESS_TOKEN_MAX_LEN)?;
+        assert!(oauth2_token_within_limit(&"a".repeat(max)));
+        assert!(!oauth2_token_within_limit(&"a".repeat(max + 1)));
         Ok(())
     }
 }
