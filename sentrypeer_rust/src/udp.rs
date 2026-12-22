@@ -370,5 +370,10 @@ Content-Length: 0\r\n\r\n";
             .replace("CSeq: 1 OPTIONS", "CSeq: 1 ACK");
         let (reply, _) = exchange(None, ack.as_bytes()).await;
         assert!(reply.is_none());
+        // Nor is a response after a bare LF
+        let response = String::from_utf8_lossy(TEST_SIP_REQUEST)
+            .replace("OPTIONS sip:100@127.0.0.1:5060 SIP/2.0", "\nSIP/2.0 200 OK");
+        let (reply, _) = exchange(None, response.as_bytes()).await;
+        assert!(reply.is_none());
     }
 }

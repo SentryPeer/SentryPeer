@@ -566,6 +566,8 @@ void test_sip_send_reply_unanswered_packets(void **state)
 			"\r\n") },
 		{ LITERAL_REQUEST("SIP/2.0 200 OK\r\n" VIA_V ALL_BUT_VIA
 				  "\r\n") },
+		{ LITERAL_REQUEST("\nSIP/2.0 200 OK\r\n" VIA_V ALL_BUT_VIA
+				  "\r\n") },
 		{ LITERAL_REQUEST("sip/2.0 200 OK\r\n" VIA_V ALL_BUT_VIA
 				  "\r\n") },
 		// Headers a reply cannot be matched without
@@ -896,6 +898,12 @@ void test_sip_daemon_unanswered_packets(void **state)
 		"From: <sip:a@127.0.0.1>;tag=1\r\n"
 		"To: <sip:b@127.0.0.1>;tag=2\r\n"
 		"Call-ID: lf-ack\r\nCSeq: 1 ACK\r\n\r\n";
+	char const lf_response[] =
+		"\nSIP/2.0 200 OK\r\n"
+		"Via: SIP/2.0/UDP 127.0.0.1:5099;branch=z9hG4bK-r\r\n"
+		"From: <sip:a@127.0.0.1>;tag=1\r\n"
+		"To: <sip:b@127.0.0.1>;tag=2\r\n"
+		"Call-ID: lf-response\r\nCSeq: 1 OPTIONS\r\n\r\n";
 	char const lf_only[] =
 		"OPTIONS sip:x SIP/2.0\n"
 		"Via: SIP/2.0/UDP 127.0.0.1:5099;branch=z9hG4bK-l\n"
@@ -911,6 +919,7 @@ void test_sip_daemon_unanswered_packets(void **state)
 
 	pid_t daemon = start_daemon("test_unanswered.db");
 	assert_daemon_no_reply(lf_ack, sizeof(lf_ack) - 1);
+	assert_daemon_no_reply(lf_response, sizeof(lf_response) - 1);
 	assert_daemon_no_reply(lf_only, sizeof(lf_only) - 1);
 	assert_daemon_no_reply(cr_only, sizeof(cr_only) - 1);
 	stop_daemon(daemon);

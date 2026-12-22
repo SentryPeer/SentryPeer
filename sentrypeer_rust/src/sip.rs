@@ -1140,6 +1140,7 @@ mod tests {
             format!("\nACK sip:x SIP/2.0\r\n{all}"),
             format!("\r\r\nACK sip:x SIP/2.0\r\n{all}"),
             format!("SIP/2.0 200 OK\r\n{all}"),
+            format!("\nSIP/2.0 200 OK\r\n{all}"),
             format!("sip/2.0 200 OK\r\n{all}"),
             // Headers a reply cannot be matched without
             format!("OPTIONS sip:x SIP/2.0\r\n{ALL_BUT_VIA}\r\n"),
