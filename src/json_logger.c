@@ -577,8 +577,8 @@ int json_http_post_with_transport(sentrypeer_config *config,
 		if (config->oauth2_mode) {
 			token = oauth2_access_token_copy(config);
 			if (token == NULL) {
-				token = transport->fetch_token(config,
-							       transport->ctx);
+				token = webhook_transport_fetch_token(transport,
+								      config);
 				if (token == NULL) {
 					fprintf(stderr,
 						"Failed to get OAuth2 Bearer token.\n");
@@ -599,9 +599,9 @@ int json_http_post_with_transport(sentrypeer_config *config,
 		}
 
 		long http_response_code = 0;
-		if (transport->post(config, json_string, token,
-				    &http_response_code,
-				    transport->ctx) != EXIT_SUCCESS) {
+		if (webhook_transport_post(transport, config, json_string,
+					   token, &http_response_code) !=
+		    EXIT_SUCCESS) {
 			free(token);
 			break;
 		}

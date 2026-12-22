@@ -55,6 +55,20 @@ struct webhook_transport {
 		    const char *token, long *http_response_code, void *ctx);
 	void *ctx;
 };
+// Call the transport's functions with its ctx
+static inline char *webhook_transport_fetch_token(const webhook_transport *t,
+						 const sentrypeer_config *config)
+{
+	return t->fetch_token(config, t->ctx);
+}
+static inline int webhook_transport_post(const webhook_transport *t,
+					 const sentrypeer_config *config,
+					 const char *json_string,
+					 const char *token,
+					 long *http_response_code)
+{
+	return t->post(config, json_string, token, http_response_code, t->ctx);
+}
 int json_http_post_with_transport(sentrypeer_config *config,
 				  const char *json_string,
 				  const webhook_transport *transport);

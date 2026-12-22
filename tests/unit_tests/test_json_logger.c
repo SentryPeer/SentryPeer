@@ -143,7 +143,7 @@ void test_oauth2_token_from_response(void **state)
 	(void)state; /* unused */
 
 	const char good[] = "{\"access_token\":\"abc\"}";
-	assert_null(oauth2_token_from_response(500, good, strlen(good)));
+	assert_null(oauth2_token_from_response(500, good, sizeof(good) - 1));
 
 	const char *bad[] = {
 		"not json",
@@ -155,11 +155,12 @@ void test_oauth2_token_from_response(void **state)
 		"{\"access_token\":\"a\\r\\nX-Evil: 1\"}",
 	};
 	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		// Every bad body is shorter than 64 bytes
 		assert_null(oauth2_token_from_response(200, bad[i],
-						       strlen(bad[i])));
+						       strnlen(bad[i], 64)));
 	}
 
-	char *token = oauth2_token_from_response(200, good, strlen(good));
+	char *token = oauth2_token_from_response(200, good, sizeof(good) - 1);
 	assert_string_equal(token, "abc");
 	free(token);
 }
