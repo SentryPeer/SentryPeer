@@ -301,7 +301,8 @@ fn via_with_source(via: &[u8], source: SocketAddr) -> Vec<u8> {
 pub fn build_sip_reply(request: &[u8], source: SocketAddr) -> Option<Vec<u8>> {
     // Like the C path, ignore everything after the first NUL
     let request = request.split(|&b| b == 0).next().unwrap_or_default();
-    // Like the parser, skip any CRs and LFs before the start line
+    // Like the parser, skip any CRs and LFs before the start line, and let
+    // a folded line end the method
     let start = request
         .iter()
         .position(|b| !matches!(b, b'\r' | b'\n'))
@@ -311,7 +312,10 @@ pub fn build_sip_reply(request: &[u8], source: SocketAddr) -> Option<Vec<u8>> {
     let is_response = start_line
         .get(..4)
         .is_some_and(|p| p.eq_ignore_ascii_case(b"SIP/"));
-    if start_line.starts_with(b"ACK ") || is_response {
+    let is_ack = start_line
+        .strip_prefix(b"ACK")
+        .is_some_and(|rest| matches!(rest.first(), None | Some(b' ' | b'\t' | b'\r' | b'\n')));
+    if is_ack || is_response {
         return None;
     }
     let header = |name: &str, max_len: usize| {
@@ -1141,6 +1145,9 @@ mod tests {
             format!("\r\r\nACK sip:x SIP/2.0\r\n{all}"),
             format!("SIP/2.0 200 OK\r\n{all}"),
             format!("\nSIP/2.0 200 OK\r\n{all}"),
+            // The parser reads a bare CR or LF then a space as a space
+            format!("ACK\n sip:x SIP/2.0\r\n{all}"),
+            format!("ACK\r\tsip:x SIP/2.0\r\n{all}"),
             format!("sip/2.0 200 OK\r\n{all}"),
             // Headers a reply cannot be matched without
             format!("OPTIONS sip:x SIP/2.0\r\n{ALL_BUT_VIA}\r\n"),

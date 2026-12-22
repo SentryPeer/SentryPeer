@@ -609,11 +609,13 @@ int sip_send_reply(sentrypeer_config const *config,
 	char reply[2048];
 
 	// An ACK or a SIP response is never answered (RFC 3261 §17.2.1). Like
-	// the parser, skip any CRs and LFs before the start line. The SIP
-	// version is case-insensitive (§7.1).
+	// the parser, skip any CRs and LFs before the start line, and let a
+	// folded line end the method. The SIP version is case-insensitive
+	// (§7.1).
 	char const *request = sip_event->packet;
 	request += strspn(request, "\r\n");
-	if (strncmp(request, "ACK ", 4) == 0 ||
+	if ((strncmp(request, "ACK", 3) == 0 &&
+	     strchr(" \t\r\n", request[3]) != NULL) ||
 	    strncasecmp(request, "SIP/", 4) == 0) {
 		return EXIT_SUCCESS;
 	}
