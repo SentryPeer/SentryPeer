@@ -20,6 +20,8 @@
 #include "conf.h"
 
 #define DEFAULT_DB_FILE_NAME "sentrypeer.db"
+// How long an insert waits for another connection to release the lock
+#define DB_BUSY_TIMEOUT_MS 5000
 
 int db_insert_bad_actor(bad_actor const *bad_actor_event,
 			sentrypeer_config const *config);

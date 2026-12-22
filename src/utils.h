@@ -121,4 +121,13 @@ char *util_sanitise_for_log(char *dest, const char *src, size_t dest_len);
 char *util_sanitise_buf_for_log(char *dest, const char *src, size_t src_len,
 				size_t dest_len);
 
+/**
+ * Copy a string, replacing each invalid UTF-8 sequence with U+FFFD as Rust's
+ * String::from_utf8_lossy() does, so JSON can hold it.
+ *
+ * @param src A NUL-terminated string, or NULL for an empty string.
+ * @return A copy to free, or NULL if it cannot be allocated.
+ */
+char *util_utf8_lossy(const char *src);
+
 #endif //SENTRYPEER_UTILS_H

@@ -71,6 +71,7 @@ fn main() {
         .allowlist_function("sip_message_event_new|sip_message_event_destroy")
         // sip_daemon.h
         .allowlist_function("sip_log_event")
+        .allowlist_var("SIP_LOG_EVENT_NOT_SAVED")
         // utils.h
         .allowlist_function("util_duplicate_string")
         // bad_actor.h
@@ -84,7 +85,10 @@ fn main() {
             "SENTRYPEER_OAUTH2_TOKEN_URL|SENTRYPEER_OAUTH2_GRANT_TYPE|SENTRYPEER_OAUTH2_AUDIENCE",
         )
         // json_logger.h
-        .allowlist_function("free_oauth2_access_token")
+        .allowlist_function(
+            "free_oauth2_access_token|oauth2_access_token_copy|oauth2_access_token_store|oauth2_access_token_invalidate",
+        )
+        .allowlist_var("OAUTH2_ACCESS_TOKEN_MAX_LEN")
         // Set whether string constants should be generated as &CStr instead of &[u8].
         .generate_cstr(true)
         // Tell cargo to invalidate the built crate whenever any of the

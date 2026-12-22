@@ -14,6 +14,7 @@
 #include <microhttpd.h>
 #include <jansson.h>
 #include "config.h"
+#include "utils.h"
 
 #include "http_common.h"
 #include "bad_actor.h"
@@ -41,9 +42,12 @@ int called_number_route(char **phone_number, struct MHD_Connection *connection,
 				phone_number_found->called_number);
 		}
 
+		char *called_number =
+			util_utf8_lossy(phone_number_found->called_number);
 		json_t *json_final_obj =
 			json_pack("{s:s}", "phone_number_found",
-				  phone_number_found->called_number);
+				  called_number ? called_number : "");
+		free(called_number);
 
 		const char *reply = json_dumps(json_final_obj, JSON_INDENT(2));
 

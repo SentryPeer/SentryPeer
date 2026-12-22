@@ -74,6 +74,10 @@ int db_insert_bad_actor(bad_actor const *bad_actor_event,
 		return EXIT_FAILURE;
 	}
 
+	// Events are logged from several threads, each with its own
+	// connection, so wait for the lock instead of dropping the event
+	sqlite3_busy_timeout(db, DB_BUSY_TIMEOUT_MS);
+
 	// TODO: Check if schema is needs to be updated
 	if (sqlite3_exec(db, schema_check, NULL, NULL, NULL) != SQLITE_OK) {
 		fprintf(stderr, "Failed to check schema\n");
