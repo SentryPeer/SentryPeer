@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changes
+- Sandbox the systemd units - [#504](https://github.com/SentryPeer/SentryPeer/pull/504)
+
+### Fixes
+- Set `WorkingDirectory` in the systemd units, so that the SIP listeners also
+  start without an existing certificate - [#503](https://github.com/SentryPeer/SentryPeer/pull/503)
+
 ## [v5.0.0] - 2026-10-15
 
 ### Changes
