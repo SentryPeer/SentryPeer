@@ -31,7 +31,30 @@ Restart=on-failure
 # land inside the default 10s StartLimitIntervalSec and the unit gives up.
 # Spacing restarts out keeps a crashing honeypot alive.
 RestartSec=5s
+
+# The honeypot is meant to be attacked. Take away what it does not need.
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+ProtectProc=invisible
 PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@aio @keyring
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target
