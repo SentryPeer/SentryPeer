@@ -17,6 +17,7 @@ After=network.target
 [Service]
 Type=simple
 EnvironmentFile=-/etc/sysconfig/sentrypeer
+WorkingDirectory=/var/lib/sentrypeer
 ExecStart=/usr/bin/sentrypeer $OPTIONS
 KillMode=mixed
 User=sentrypeer
