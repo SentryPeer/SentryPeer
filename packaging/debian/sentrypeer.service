@@ -18,6 +18,8 @@ Documentation=https://github.com/SentryPeer/SentryPeer/blob/main/README.md
 [Service]
 Type=simple
 EnvironmentFile=-/etc/default/sentrypeer
+WorkingDirectory=/var/lib/sentrypeer
+UMask=0077
 ExecStart=/usr/bin/sentrypeer $OPTIONS
 KillMode=mixed
 User=sentrypeer
