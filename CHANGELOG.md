@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changes
 - Sandbox the systemd units - [#504](https://github.com/SentryPeer/SentryPeer/pull/504)
+- Create the private TLS key with mode 0600 - [#506](https://github.com/SentryPeer/SentryPeer/pull/506)
 
 ### Fixes
 - Set `WorkingDirectory` in the systemd units, so that the SIP listeners also
