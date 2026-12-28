@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::ffi::CStr;
 use std::fs::File;
 use std::io;
-use std::io::BufReader;
+use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Copy, Clone)]
@@ -232,9 +232,20 @@ pub fn create_certs() -> io::Result<()> {
             .map_err(|err| io::Error::other(format!("Failed to create cert: {err}")))?;
 
     std::fs::write("cert.pem", cert.pem())?;
-    std::fs::write("key.pem", signing_key.serialize_pem())?;
+    write_private_key(Path::new("key.pem"), &signing_key.serialize_pem())
+}
 
-    Ok(())
+// Only our user may read the key, also if the file already exists
+fn write_private_key(path: &Path, pem: &str) -> io::Result<()> {
+    let mut options = File::options();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    file.write_all(pem.as_bytes())
 }
 
 #[cfg(test)]
@@ -362,6 +373,24 @@ mod tests {
         assert_ne!(config_file_path, PathBuf::from("./sentrypeer.toml"));
 
         unsafe { sentrypeer_config_destroy(&mut sentrypeer_c_config) };
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_private_key_is_only_readable_by_owner() -> io::Result<()> {
+        use std::fs::{self, Permissions};
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = std::env::temp_dir().join(format!("sentrypeer-key-{}.pem", std::process::id()));
+        write_private_key(&path, "key")?;
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+
+        fs::set_permissions(&path, Permissions::from_mode(0o644))?;
+        write_private_key(&path, "new")?;
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&path)?, "new");
+
+        fs::remove_file(&path)
     }
 
     #[test]
