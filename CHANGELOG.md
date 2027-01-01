@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Set `WorkingDirectory` in the systemd units, so that the SIP listeners also
   start without an existing certificate - [#503](https://github.com/SentryPeer/SentryPeer/pull/503)
 
-## [v5.0.0] - 2026-10-15
+## [v5.0.0] - 2027-10-15
 
 ### Changes
 - Update crates using `cargo update` for latest versions and to fix compile issues with `bindgen`
@@ -33,7 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fix abort on a SIP response packet, which has no method, so `sip_method` is
   NULL and `util_duplicate_string()` asserts - [#446](https://github.com/SentryPeer/SentryPeer/pull/446)
 
-## [4.0.5] - 2026-07-27
+## [4.0.5] - 2027-07-27
 
 ### Fixes
 - Removed the requirement of supplying `client_id` and `client_secret` on the 
